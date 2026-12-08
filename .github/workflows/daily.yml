@@ -1,1 +1,45 @@
+name: Daily Cambodia Aviation & Market Report
+
+on:
+  schedule:
+    # UTC 02:00 = 金边时间 (UTC+7) 每天早上 09:00 自动运行
+    - cron: '30 1 * * *'
+  # 允许在 GitHub 网页端手动点击 "Run workflow" 随时测试
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. 拉取仓库代码
+        uses: actions/checkout@v4
+
+      - name: 2. 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 3. 安装依赖库
+        run: |
+          pip install requests feedparser pandas openpyxl python-docx
+
+      - name: 4. 运行智能体抓取情报并生成报告
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          WX_APPID: ${{ secrets.WX_APPID }}
+          WX_APPSECRET: ${{ secrets.WX_APPSECRET }}
+          WX_OPENID: ${{ secrets.WX_OPENID }}
+          WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
+        run: |
+          python run_daily.py
+
+      - name: 5. 自动提交最新网页与报告到 GitHub
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add docs/ reports/
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update daily market report" && git push)
 
