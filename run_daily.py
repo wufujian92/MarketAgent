@@ -186,7 +186,8 @@ RSS_FEEDS = [
             GNEWS_BASE
             + urllib.parse.quote(
                 '(柬埔寨 民航 OR 德崇国际机场 OR 暹粒机场 OR 西港机场 OR 东航 OR'
-                ' 南航 OR 厦航 OR 春秋航空 OR 柬埔寨航空 OR 旅游部 OR 财经部)'
+                ' 南航 OR 厦航 OR 春秋航空 OR 柬埔寨航空 OR 旅游部 OR 财经部)(site:cc-times.com OR site:jianhuadaily.com OR'
+                ' site:khmertimeschinese.com OR site:tnaot.cn OR site:m-chinese.freshnews.com.kh)'
             )
             + '&hl=zh-CN&gl=CN&ceid=CN:zh-Hans'
         ),
