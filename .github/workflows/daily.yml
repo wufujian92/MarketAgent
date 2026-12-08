@@ -1,45 +1,70 @@
+```yaml
 name: Daily Cambodia Aviation & Market Report
 
 on:
   schedule:
-    # UTC 02:00 = 金边时间 (UTC+7) 每天早上 09:00 自动运行
+    # 定时1：UTC 01:30 = 金边时间 08:30 -> 抓取当天新闻并更新发布网页
     - cron: '30 1 * * *'
-  # 允许在 GitHub 网页端手动点击 "Run workflow" 随时测试
+    # 定时2：UTC 02:00 = 金边时间 09:00 -> 网页已部署就绪，准时发送微信卡片
+    - cron: '0 2 * * *'
+  # 手动点击 Run workflow 时，自动执行“更新网页 -> 等待部署 -> 发微信”全流程
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-and-push:
+  # 任务A：08:30 抓取并部署网页（手动测试时也会执行）
+  build-web:
+    if: github.event.schedule == '30 1 * * *' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - name: 1. 拉取仓库代码
+      - name: 1. 拉取代码
         uses: actions/checkout@v4
 
-      - name: 2. 配置 Python 环境
+      - name: 2. 配置 Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: 3. 安装依赖库
-        run: |
-          pip install requests feedparser pandas openpyxl python-docx
+      - name: 3. 安装依赖
+        run: pip install requests feedparser pandas openpyxl python-docx
 
-      - name: 4. 运行智能体抓取情报并生成报告
+      - name: 4. 采集当天新闻并生成中文网页
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          WX_APPID: ${{ secrets.WX_APPID }}
-          WX_APPSECRET: ${{ secrets.WX_APPSECRET }}
-          WX_OPENID: ${{ secrets.WX_OPENID }}
-          WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
-        run: |
-          python run_daily.py
+        run: python run_daily.py build
 
-      - name: 5. 自动提交最新网页与报告到 GitHub
+      - name: 5. 推送最新网页到 GitHub Pages
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add docs/ reports/
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update daily market report" && git push)
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update daily news" && git push)
 
+  # 任务B：09:00 发送微信通知（若为手动测试，则自动等60秒待Pages上线后发送）
+  notify-wechat:
+    needs: build-web
+    if: always() && (github.event.schedule == '0 2 * * *' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. 拉取最新状态文件
+        uses: actions/checkout@v4
+
+      - name: 2. 等待 GitHub Pages 刷新完成（仅手动测试时等待）
+        if: github.event_name == 'workflow_dispatch'
+        run: sleep 60
+
+      - name: 3. 配置 Python 与依赖
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests feedparser pandas openpyxl python-docx
+
+      - name: 4. 发送微信卡片
+        env:
+          WX_APPID: ${{ secrets.WX_APPID }}
+          WX_APPSECRET: ${{ secrets.WX_APPSECRET }}
+          WX_OPENID: ${{ secrets.WX_OPENID }}
+          WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
+        run: python run_daily.py notify
