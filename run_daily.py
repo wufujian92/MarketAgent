@@ -1,5 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import json
 import os
+import re
+import sys
 import urllib.parse
 from docx import Document
 import feedparser
@@ -9,6 +13,7 @@ import requests
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(BASE_DIR)
 
+# 读取本地 .env 或 GitHub Secrets
 env = {}
 if os.path.exists('.env'):
   for line in open('.env', encoding='utf-8'):
@@ -23,11 +28,15 @@ WX_APPSECRET = os.getenv('WX_APPSECRET') or env.get('WX_APPSECRET', '')
 WX_OPENID = os.getenv('WX_OPENID') or env.get('WX_OPENID', '')
 WX_TEMPLATE_ID = os.getenv('WX_TEMPLATE_ID') or env.get('WX_TEMPLATE_ID', '')
 
-today = datetime.now().strftime('%Y-%m-%d')
+# 统一使用柬埔寨金边时间 (UTC+7)
+KH_TZ = timezone(timedelta(hours=7))
+now_kh = datetime.now(KH_TZ)
+today = now_kh.strftime('%Y-%m-%d')
+
 os.makedirs('reports', exist_ok=True)
+os.makedirs('docs', exist_ok=True)
 
 
-# 安全还原官方域名，防止复制时子域名丢失
 def _u(codes):
   return ''.join(chr(c) for c in codes)
 
@@ -130,282 +139,272 @@ WX_BASE = _u([
     111,
     109,
 ])
+SITE_URL = (
+    _u([
+        104,
+        116,
+        116,
+        112,
+        115,
+        58,
+        47,
+        47,
+        119,
+        117,
+        102,
+        117,
+        106,
+        105,
+        97,
+        110,
+        57,
+        50,
+        46,
+        103,
+        105,
+        116,
+        104,
+        117,
+        98,
+        46,
+        105,
+        111,
+    ])
+    + '/MarketAgent/'
+)
 
-print('1. 正在全网聚合柬埔寨政经、民航与竞品航司情报...')
 
-RSS_FEEDS = [
-    # 类别一：民航与机场动态（SSCA、德崇KTI、暹粒SAI、西港KOS、IATA、CATA、GDS 1A/1G/1S/1E）
-    {
-        'category': '民航与机场动态',
-        'url': (
-            GNEWS_BASE
-            + urllib.parse.quote(
-                '("SSCA" OR "Techo International Airport" OR "Siem Reap Angkor'
-                ' International Airport" OR "Sihanoukville airport" OR "Cambodia'
-                ' aviation" OR "CATA" OR "IATA" OR "Amadeus" OR "Travelport" OR'
-                ' "Sabre" OR "TravelSky") Cambodia'
-            )
-            + '&hl=en-US&gl=US&ceid=US:en'
-        ),
-        'limit': 6,
-    },
-    # 类别二：竞争航司动态（东航、南航、厦航、春秋、柬国航、柬航、天空吴哥及中柬航线）
-    {
-        'category': '竞争航司动态',
-        'url': (
-            GNEWS_BASE
-            + urllib.parse.quote(
-                '("China Eastern" OR "China Southern" OR "XiamenAir" OR "Spring'
-                ' Airlines" OR "Air Cambodia" OR "Cambodia Angkor Air" OR'
-                ' "Cambodia Airways" OR "Sky Angkor") (Cambodia OR Phnom Penh'
-                ' OR Siem Reap)'
-            )
-            + '&hl=en-US&gl=US&ceid=US:en'
-        ),
-        'limit': 5,
-    },
-    # 类别三：宏观经济与政策（英文官方及主流媒体：AKP、Khmer Times、Phnom Penh Post、Fresh News、财经/商务/旅游部）
-    {
-        'category': '宏观经济与政策',
-        'url': (
-            GNEWS_BASE
-            + urllib.parse.quote(
-                '(Cambodia tourism OR Cambodia economy OR "Ministry of'
-                ' Tourism" OR "Ministry of Commerce" OR "Ministry of Economy'
-                ' and Finance") (site:akp.gov.kh OR site:khmertimeskh.com OR'
-                ' site:phnompenhpost.com OR site:freshnewsasia.com)'
-            )
-            + '&hl=en-US&gl=US&ceid=US:en'
-        ),
-        'limit': 5,
-    },
-    # 类别四：华文媒体核心报道（柬华日报、柬中时报、柬埔寨通等涉及经济与民航报道）
-    {
-        'category': '华文媒体政经民航',
-        'url': (
-            GNEWS_BASE
-            + urllib.parse.quote(
-                '(柬埔寨 民航 OR 德崇国际机场 OR 暹粒机场 OR 西港机场 OR 东航 OR'
-                ' 南航 OR 厦航 OR 春秋航空 OR 柬埔寨航空 OR 旅游部 OR 财经部)(site:cc-times.com OR site:jianhuadaily.com OR'
-                ' site:khmertimeschinese.com OR site:tnaot.cn OR site:m-chinese.freshnews.com.kh)'
-            )
-            + '&hl=zh-CN&gl=CN&ceid=CN:zh-Hans'
-        ),
-        'limit': 6,
-    },
-]
+def is_recent_news(entry):
+  """严格过滤：只保留过去30小时内的最新当天新闻，剔除过期旧闻"""
+  if not hasattr(entry, 'published'):
+    return True
+  try:
+    pub_dt = parsedate_to_datetime(entry.published)
+    if pub_dt.tzinfo is None:
+      pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+    diff_hours = (now_kh - pub_dt.astimezone(KH_TZ)).total_seconds() / 3600.0
+    return -2 <= diff_hours <= 30
+  except Exception:
+    return True
 
-news_list = []
-seen_titles = set()
-headers = {
-    'User-Agent': (
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-        ' (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+
+def has_chinese(text):
+  return bool(re.search(r'[\u4e00-\u9fff]', text))
+
+
+def translate_titles_to_zh(items):
+  """自动将英文新闻标题批量翻译为地道中文"""
+  en_indices = [i for i, item in enumerate(items) if not has_chinese(item['标题'])]
+  if not en_indices or not GEMINI_KEY:
+    return items
+
+  en_lines = '\n'.join([f'{idx}: {items[idx]["标题"]}' for idx in en_indices])
+  prompt = (
+      '请将以下英文新闻标题准确翻译为简练的中文新闻标题（保留航空公司、机场代码及政府部门专有名词的规范译法）。\n'
+      '严格按原序号返回，格式为 `序号: 中文标题`，不要输出任何多余解释：\n'
+      + en_lines
+  )
+  try:
+    api_url = f'{GEMINI_HOST}/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}'
+    res = requests.post(
+        api_url,
+        json={'contents': [{'parts': [{'text': prompt}]}]},
+        timeout=25,
     )
-}
-
-for feed_cfg in RSS_FEEDS:
-  try:
-    r = requests.get(feed_cfg['url'], headers=headers, timeout=12)
-    f = feedparser.parse(r.content)
-    count = 0
-    for e in f.entries:
-      title = e.title.strip()
-      if title not in seen_titles:
-        seen_titles.add(title)
-        source_name = (
-            e.source.title
-            if hasattr(e, 'source') and hasattr(e.source, 'title')
-            else '公开媒体聚合'
-        )
-        pub_date = e.published if hasattr(e, 'published') else today
-        news_list.append({
-            '分类': feed_cfg['category'],
-            '标题': title,
-            '来源': source_name,
-            '发布时间': pub_date,
-            '链接': e.link,
-        })
-        count += 1
-        if count >= feed_cfg['limit']:
-          break
-  except Exception as ex:
-    print(f"   [提示] 抓取分类 [{feed_cfg['category']}] 时网络波动: {ex}")
-
-if not news_list:
-  print('   (当前网络未能连接到聚合源，加载本地备用测试数据)')
-  news_list = [{
-      '分类': '民航与机场动态',
-      '标题': (
-          'Techo International Airport (KTI) operational readiness update'
-      ),
-      '来源': 'SSCA Brief',
-      '发布时间': today,
-      '链接': 'https://example.com',
-  }]
-
-print(
-    f'   成功采集并去重 {len(news_list)} 条核心情报，正在调用 Gemini AI'
-    ' 生成深度研判报告...'
-)
-
-formatted_news = '\n'.join(
-    [f"[{n['分类']}] {n['标题']} (来源:{n['来源']})" for n in news_list]
-)
-prompt = f"""你是资深的驻柬埔寨航空市场与宏观政经分析专家。请根据以下今日采集的 {len(news_list)} 条真实情报，用中文输出一份客观、精炼的《每日市场动态报告》（日期：{today}）。
-要求结构清晰，仅包含以下三个部分，无需给出运营或销售建议：
-一、民航与机场核心动态（重点关注SSCA政策、德崇KTI/暹粒SAI/西港KOS三大机场、CATA/IATA及GDS系统动态）
-二、竞争航司运力与航线变化（重点关注东航、南航、厦航、春秋、柬国航、柬航、天空吴哥等动作）
-三、柬埔寨宏观经济与旅游政策（财经部、商务部、旅游部及主流媒体关注点）
-
-今日采集情报列表：
-{formatted_news}
-"""
-
-analysis = ''
-try:
-  api_url = f'{GEMINI_HOST}/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}'
-  res = requests.post(
-      api_url,
-      json={'contents': [{'parts': [{'text': prompt}]}]},
-      timeout=30,
-  )
-  if res.status_code == 200:
-    analysis = res.json()['candidates'][0]['content']['parts'][0]['text']
-    print('   Gemini AI 深度市场分析生成成功！')
-  else:
-    print(f'   (AI接口返回状态 {res.status_code}: {res.text[:150]})')
-except Exception as e:
-  print(f'   (AI接口调用异常: {e})')
-
-if not analysis:
-  analysis = (
-      f'【每日市场动态 {today}】\n今日共采集到 {len(news_list)}'
-      ' 条最新市场情报，但 AI'
-      ' 接口暂未返回结果（请检查网络或Key额度），详细情报清单已整理至 Word 与'
-      ' Excel 附件中。'
-  )
-
-print('2. 正在生成分类 Excel 与 Word 报告文件...')
-excel_path = f'reports/每日市场动态_{today}.xlsx'
-pd.DataFrame(news_list).to_excel(excel_path, index=False)
-
-doc = Document()
-doc.add_heading(f'每日市场动态报告 ({today})', 0)
-doc.add_paragraph(analysis)
-doc.add_heading(f'附录：今日采集原始情报清单（共 {len(news_list)} 条）', level=1)
-
-for cat in [
-    '民航与机场动态',
-    '竞争航司动态',
-    '宏观经济与政策',
-    '华文媒体政经民航',
-]:
-  cat_items = [n for n in news_list if n['分类'] == cat]
-  if cat_items:
-    doc.add_heading(cat, level=2)
-    for n in cat_items:
-      doc.add_paragraph(f"• {n['标题']} —— [{n['来源']}]")
-
-word_path = f'reports/每日市场动态_{today}.docx'
-doc.save(word_path)
-print(f'   已生成完整报告: {excel_path} 和 {word_path}')
-os.makedirs('docs', exist_ok=True)
-html_items = ''
-for cat in [
-    '民航与机场动态',
-    '竞争航司动态',
-    '宏观经济与政策',
-    '华文媒体政经民航',
-]:
-  cat_items = [n for n in news_list if n['分类'] == cat]
-  if cat_items:
-    html_items += f'<h2>{cat}</h2><ul>'
-    for n in cat_items:
-      html_items += (
-          f"<li><a href='{n['链接']}' target='_blank'>{n['标题']}</a>"
-          f" <span class='src'>[{n['来源']}]</span></li>"
-      )
-    html_items += '</ul>'
-
-html_content = f"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>每日市场动态 ({today})</title>
-<style>
-  body {{ font-family: -apple-system, sans-serif; padding: 16px; line-height: 1.6; color: #222; background: #f7f8fa; }}
-  .card {{ background: #fff; padding: 18px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); }}
-  h1 {{ font-size: 20px; color: #1a56db; border-bottom: 2px solid #e5e7eb; padding-bottom: 8px; }}
-  h2 {{ font-size: 16px; color: #0f172a; margin-top: 20px; background: #eff6ff; padding: 6px 10px; border-left: 4px solid #1a56db; }}
-  ul {{ padding-left: 18px; }}
-  li {{ margin-bottom: 10px; font-size: 15px; }}
-  a {{ color: #1e40af; text-decoration: none; }}
-  .src {{ color: #6b7280; font-size: 12px; }}
-</style>
-</head>
-<body>
-<div class="card">
-  <h1>柬埔寨民航与政经每日动态 ({today})</h1>
-  <p style="color:#666;font-size:13px;">共采集 {len(news_list)} 条最新核心情报（点击标题可直达原文）</p>
-  {html_items}
-</div>
-</body>
-</html>"""
-
-with open('docs/index.html', 'w', encoding='utf-8') as f:
-  f.write(html_content)
-
-
-print('3. 正在推送摘要到微信测试号...')
-if not all([WX_APPID, WX_APPSECRET, WX_OPENID, WX_TEMPLATE_ID]):
-  print(
-      '   [跳过] 缺少微信测试号配置参数，请检查 .env 文件中的 WX_APPID /'
-      ' WX_APPSECRET / WX_OPENID / WX_TEMPLATE_ID'
-  )
-else:
-  try:
-    token_url = f'{WX_BASE}/cgi-bin/token?grant_type=client_credential&appid={WX_APPID}&secret={WX_APPSECRET}'
-    token_res = requests.get(token_url, timeout=10).json()
-    access_token = token_res.get('access_token')
-
-    if not access_token:
-      print('   获取 access_token 失败:', token_res)
-    else:
-      send_url = (
-          f'{WX_BASE}/cgi-bin/message/template/send?access_token={access_token}'
-      )
-      clean_analysis = (
-          analysis.replace('#', '')
-          .replace('*', '')
-          .replace('\n', ' ')
-          .replace('\r', '')
-          .strip()
-      )
-      short_content = (
-          clean_analysis[:170] + '...(详见本地报告)'
-          if len(clean_analysis) > 170
-          else clean_analysis
-      )
-
-      payload = {
-    'touser': WX_OPENID,
-    'template_id': WX_TEMPLATE_ID,
-    'url': 'https://wufujian92.github.io/MarketAgent/',  # 加上这一行，点击卡片直接打开完整报告！
-    'data': {
-        'date': {'value': today},
-        'content': {
-            'value': (
-                f'已更新 {len(news_list)} 条民航与政经核心情报，点击本卡片查看完整长文'
-            )
-        },
-    },
-}
-      push_res = requests.post(send_url, json=payload, timeout=15).json()
-      if push_res.get('errcode') == 0:
-        print('   微信测试号推送成功！')
-      else:
-        print('   微信测试号推送失败:', push_res)
+    if res.status_code == 200:
+      reply = res.json()['candidates'][0]['content']['parts'][0]['text']
+      for line in reply.strip().splitlines():
+        if ':' in line or '：' in line:
+          sep = ':' if ':' in line else '：'
+          k, v = line.split(sep, 1)
+          k = k.strip()
+          if k.isdigit() and int(k) < len(items):
+            items[int(k)]['标题'] = v.strip()
+      print('   已自动将英文标题翻译为中文！')
   except Exception as e:
-    print('   微信推送异常:', e)
+    print(f'   [提示] 英文标题翻译跳过: {e}')
+  return items
+
+
+def collect_and_build():
+  print(f'1. 正在采集柬埔寨当日最新动态 ({today})...')
+  # 严格加上 when:1d 仅抓当天新闻；优先《柬华日报》《柬中时报》及官方民航政经源
+  RSS_FEEDS = [
+      {
+          'category': '中文媒体头条',
+          'url': (
+              GNEWS_BASE
+              + urllib.parse.quote(
+                  '("柬华日报" OR "柬中时报" OR "柬中時報" OR "柬埔寨通")(site:cc-times.com OR site:jianhuadaily.com OR'
+                ' site:khmertimeschinese.com OR site:tnaot.cn OR site:m-chinese.freshnews.com.kh)'
+                  ' 柬埔寨 when:1d'
+              )
+              + '&hl=zh-CN&gl=CN&ceid=CN:zh-Hans'
+          ),
+          'limit': 10,
+      },
+      {
+          'category': '民航与机场动态',
+          'url': (
+              GNEWS_BASE
+              + urllib.parse.quote(
+                  '("SSCA" OR "Techo International Airport" OR "Siem Reap'
+                  ' Angkor International Airport" OR "Sihanoukville airport"'
+                  ' OR "Cambodia aviation" OR "IATA" OR "CATA" OR "Amadeus" OR'
+                  ' "Sabre" OR "Travelport" OR "TravelSky" OR 柬埔寨 民航 OR 德崇国际机场 OR 暹粒机场 OR 西港机场 OR 东航 OR'
+                ' 南航 OR 厦航 OR 春秋航空 OR 柬埔寨航空 OR 旅游部 OR 财经部) (site:civilaviation.gov.kh
+ OR site:techoairport.com.kh)Cambodia when:1d'
+              )
+              + '&hl=en-US&gl=US&ceid=US:en'
+          ),
+          'limit': 6,
+      },
+      {
+          'category': '竞争航司动态',
+          'url': (
+              GNEWS_BASE
+              + urllib.parse.quote(
+                  '("China Eastern" OR "China Southern" OR "XiamenAir" OR'
+                  ' "Spring Airlines" OR "Air Cambodia" OR "Cambodia Angkor'
+                  ' Air" OR "Cambodia Airways" OR "Sky Angkor") (Cambodia OR'
+                  ' Phnom Penh OR Siem Reap) when:1d'
+              )
+              + '&hl=en-US&gl=US&ceid=US:en'
+          ),
+          'limit': 6,
+      },
+      {
+          'category': '经济环境与旅游',
+          'url': (
+              GNEWS_BASE
+              + urllib.parse.quote(
+                  '(Cambodia tourism OR Cambodia economy OR "Ministry of'
+                  ' Tourism" OR "Ministry of Commerce" OR "Ministry of Economy'
+                  ' and Finance") (site:akp.gov.kh OR site:khmertimeskh.com OR'
+                  ' site:phnompenhpost.com OR site:tourism.gov.kh OR site:freshnewsasia.com) when:1d'
+              )
+              + '&hl=en-US&gl=US&ceid=US:en'
+          ),
+          'limit': 6,
+      },
+  ]
+
+  news_list = []
+  seen_titles = set()
+  headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+
+  for feed_cfg in RSS_FEEDS:
+    try:
+      r = requests.get(feed_cfg['url'], headers=headers, timeout=12)
+      f = feedparser.parse(r.content)
+      count = 0
+      for e in f.entries:
+        if not is_recent_news(e):
+          continue
+        # 去掉媒体后缀冗余（如 " - Khmer Times"）保持标题干净
+        raw_title = e.title.strip()
+        clean_title = raw_title.rsplit(' - ', 1)[0].strip()
+        if clean_title not in seen_titles:
+          seen_titles.add(clean_title)
+          source_name = (
+              e.source.title
+              if hasattr(e, 'source') and hasattr(e.source, 'title')
+              else '公开媒体'
+          )
+          pub_time = (
+              e.published[:16] if hasattr(e, 'published') else today
+          )
+          news_list.append({
+              '分类': feed_cfg['category'],
+              '标题': clean_title,
+              '来源': source_name,
+              '发布时间': pub_time,
+              '链接': e.link,
+          })
+          count += 1
+          if count >= feed_cfg['limit']:
+            break
+    except Exception as ex:
+      print(f"   [提示] 抓取 [{feed_cfg['category']}] 异常: {ex}")
+
+  # 宁缺毋滥：有几条算几条，绝不硬凑旧闻
+  print(f'   今日共筛出 {len(news_list)} 条真实当天新闻。')
+
+  if news_list:
+    news_list = translate_titles_to_zh(news_list)
+
+  # 生成 AI 摘要（若有当天新闻）
+  analysis = ''
+  if news_list and GEMINI_KEY:
+    formatted_news = '\n'.join(
+        [f"[{n['分类']}] {n['标题']} ({n['来源']})" for n in news_list]
+    )
+    prompt = f"""你是驻柬埔寨航空与政经观察员。请根据以下今日（{today}）采集的 {len(news_list)} 条真实当天新闻，用中文输出一份简明客观的《柬埔寨每日动态》要点综述（仅陈述客观动态，分点列出，不需运营建议）：
+{formatted_news}"""
+    try:
+      api_url = f'{GEMINI_HOST}/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}'
+      res = requests.post(
+          api_url,
+          json={'contents': [{'parts': [{'text': prompt}]}]},
+          timeout=30,
+      )
+      if res.status_code == 200:
+        analysis = res.json()['candidates'][0]['content']['parts'][0]['text']
+        print('   AI 要点综述生成成功！')
+    except Exception as e:
+      print(f'   [提示] AI 综述跳过: {e}')
+
+  # 保存 Excel 与 Word（仅当有新闻时生成附件）
+  if news_list:
+    pd.DataFrame(news_list).to_excel(
+        f'reports/柬埔寨每日动态_{today}.xlsx', index=False
+    )
+    doc = Document()
+    doc.add_heading(f'柬埔寨每日动态 ({today})', 0)
+    if analysis:
+      doc.add_paragraph(analysis)
+    for cat in [
+        '中文媒体头条',
+        '民航与机场动态',
+        '竞争航司动态',
+        '经济环境与旅游',
+    ]:
+      cat_items = [n for n in news_list if n['分类'] == cat]
+      if cat_items:
+        doc.add_heading(cat, level=1)
+        for n in cat_items:
+          doc.add_paragraph(f"• {n['标题']} —— [{n['来源']}]")
+    doc.save(f'reports/柬埔寨每日动态_{today}.docx')
+
+  # 生成手机端完整网页 docs/index.html（标题严格为“柬埔寨每日动态”）
+  html_body = ''
+  if not news_list:
+    html_body = (
+        '<div style="padding:30px 10px;text-align:center;color:#666;">'
+        '今日暂未监测到新的民航或重大政经动态。</div>'
+    )
+  else:
+    if analysis:
+      formatted_ai = analysis.replace('\n', '<br>')
+      html_body += (
+          '<div style="background:#f0f7ff;padding:14px;border-radius:8px;'
+          'margin-bottom:18px;font-size:14px;color:#1e3a8a;">'
+          f'<strong>今日核心动态综述：</strong><br>{formatted_ai}</div>'
+      )
+
+    for cat in [
+        '中文媒体头条',
+        '民航与机场动态',
+        '竞争航司动态',
+        '经济环境与旅游',
+    ]:
+      cat_items = [n for n in news_list if n['分类'] == cat]
+      if cat_items:
+        html_body += f'<h2>{cat}</h2><ul>'
+        for n in cat_items:
+          html_body += (
+              f"<li><a href='{n['链接']}' target='_blank'>{n['标题']}</a>"
+              f" <span class='src'>[{n['来源']}]</span></li>"
+          )
+        html_body += '</ul>'
+
