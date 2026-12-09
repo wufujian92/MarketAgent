@@ -281,7 +281,7 @@ def make_analysis(items: list[dict[str, str]]) -> str:
       if GEMINI_KEY:
         safe_err = safe_err.replace(GEMINI_KEY, "***")
       log(f"[警告] Gemini分析失败：{safe_err}")
-      return "AI综述暂不可用，以下为今日采集的分类新闻动态列表。
+      return "AI综述暂不可用，以下为今日采集的分类新闻动态列表。"
 
 
 def save_reports(items: list[dict[str, str]], analysis: str) -> None:
