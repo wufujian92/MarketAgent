@@ -251,8 +251,7 @@ def collect_and_build():
                   '("SSCA" OR "Techo International Airport" OR "Siem Reap'
                   ' Angkor International Airport" OR "Sihanoukville airport"'
                   ' OR "Cambodia aviation" OR "IATA" OR "CATA" OR "Amadeus" OR'
-                  ' "Sabre" OR "Travelport" OR "TravelSky" OR 柬埔寨 民航 OR 德崇国际机场 OR 暹粒机场 OR 西港机场 OR 东航 OR'
-                ' 南航 OR 厦航 OR 春秋航空 OR 柬埔寨航空 OR 柬埔寨国家航空 OR 旅游部 OR 财经部) (site:civilaviation.gov.kh
+                  ' "Sabre" OR "Travel Agency" or "Ticket Agency" OR "Travelport" OR "TravelSky" OR 柬埔寨 民航 OR 德崇国际机场 OR 暹粒机场 OR 西港机场 OR 东航 OR 南航 OR 厦航 OR 春秋航空 OR 柬埔寨航空 OR 柬埔寨国家航空 OR 旅游部 OR 财经部) (site:civilaviation.gov.kh
  OR site:techoairport.com.kh)Cambodia when:1d'
               )
               + '&hl=en-US&gl=US&ceid=US:en'
