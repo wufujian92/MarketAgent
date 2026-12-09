@@ -1,85 +1,89 @@
-
 name: 今日市场动态
 
 on:
   schedule:
-    # 每天14:30柬埔寨时间：采集新闻、AI分析、更新网页
+    # 14:30 Cambodia time (UTC+7) = 07:30 UTC: collect news and publish reports
     - cron: '30 7 * * *'
-
-    # 每天15:00柬埔寨时间：发送微信日报
+    # 15:00 Cambodia time (UTC+7) = 08:00 UTC: send report via WeChat test-account template
     - cron: '0 8 * * *'
-
-  # 允许手动测试
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-
-  # 任务A：14:30采集新闻并更新网页
-  build:
-    name: Collect News and Build Report
-    if: github.event.schedule == '30 7 * * *' || github.event_name == 'workflow_dispatch'
+  build-report:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '30 7 * * *' }}
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     steps:
-      - name: 1. 拉取项目代码
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
-      - name: 2. 配置Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
-      - name: 3. 安装依赖
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install requests feedparser pandas openpyxl python-docx
 
-      - name: 4. 采集新闻并生成中文市场报告
+      - name: Collect news and build reports
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          python run_daily.py build
+        run: python run_daily.py build
 
-      - name: 5. 更新GitHub Pages
+      - name: Commit and push generated reports
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
           git add docs/ reports/
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update daily market news" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update daily market report"
+            git push origin HEAD:main
+          else
+            echo "No report changes to commit."
+          fi
 
-  # 任务B：15:00发送微信日报
-  notify:
-    name: Send WeChat Daily Report
-    needs: build
-    if: always() && (github.event.schedule == '0 8 * * *' || github.event_name == 'workflow_dispatch')
+  send-wechat-test-account:
+    needs: build-report
+    # At 08:00 UTC the build job is intentionally skipped; at manual run,
+    # send only if the build completed successfully.
+    if: ${{ always() && ((github.event_name == 'schedule' && github.event.schedule == '0 8 * * *') || (github.event_name == 'workflow_dispatch' && needs.build-report.result == 'success')) }}
     runs-on: ubuntu-latest
-
+    timeout-minutes: 5
     steps:
-      - name: 1. 拉取最新项目代码
+      - name: Checkout latest repository state
         uses: actions/checkout@v4
+        with:
+          ref: main
 
-      - name: 2. 等待网页部署（手动测试时）
-        if: github.event_name == 'workflow_dispatch'
+      - name: Wait for GitHub Pages after manual test
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         run: sleep 60
 
-      - name: 3. 配置Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: 4. 安装依赖
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests feedparser pandas openpyxl python-docx
+      - name: Install notification dependency
+        run: python -m pip install --upgrade pip && pip install requests
 
-      - name: 5. 发送微信日报
+      - name: Send daily report via WeChat test account
         env:
           WX_APPID: ${{ secrets.WX_APPID }}
           WX_APPSECRET: ${{ secrets.WX_APPSECRET }}
           WX_OPENID: ${{ secrets.WX_OPENID }}
           WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
-        run: |
-          python run_daily.py notify
+          WX_TEMPLATE_URL: ${{ secrets.WX_TEMPLATE_URL }}
+          WX_TEMPLATE_DATA_JSON: ${{ secrets.WX_TEMPLATE_DATA_JSON }}
+          WX_FIELD_TITLE: ${{ vars.WX_FIELD_TITLE }}
+          WX_FIELD_DATE: ${{ vars.WX_FIELD_DATE }}
+          WX_FIELD_SUMMARY: ${{ vars.WX_FIELD_SUMMARY }}
+        run: python run_daily.py notify
