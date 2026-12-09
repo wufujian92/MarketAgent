@@ -1,0 +1,5 @@
+requests
+feedparser
+pandas
+openpyxl
+python-docx
