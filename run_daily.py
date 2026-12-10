@@ -27,8 +27,10 @@ os.chdir(BASE_DIR)
 
 REPORTS_DIR = BASE_DIR / "reports"
 DOCS_DIR = BASE_DIR / "docs"
+ARCHIVE_DIR = DOCS_DIR / "archive"
 REPORTS_DIR.mkdir(exist_ok=True)
 DOCS_DIR.mkdir(exist_ok=True)
+ARCHIVE_DIR.mkdir(exist_ok=True)
 
 KH_TZ = timezone(timedelta(hours=7))
 NOW_KH = datetime.now(KH_TZ)
@@ -42,7 +44,6 @@ WX_TEMPLATE_ID = os.getenv("WX_TEMPLATE_ID", "").strip()
 
 GNEWS_BASE = "https://news.google.com/rss/search?q="
 
-# 优先使用高可用稳定模型，并对 503 临时拥堵自动重试
 GEMINI_MODELS = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
@@ -50,7 +51,6 @@ GEMINI_MODELS = [
     "gemini-4-hydrogen",
 ]
 
-# 过滤图片附件、无关体育赛事、纯英文无关地区新闻等噪音
 INVALID_TITLE_PATTERNS = [
     r"^[a-zA-Z0-9_\-\.\(\)\s]+$",
     r"^[\u4e00-\u9fff]{1,3}\d+\s*(\(\d+\))?$",
@@ -69,13 +69,27 @@ NOISE_KEYWORDS = [
     "imessage",
 ]
 
-# 新闻必须包含至少一个柬埔寨/中柬航线核心关联词，彻底杜绝美国高中篮球、欧洲旅游等无关噪音
 RELEVANCE_KEYWORDS = [
     "cambodia", "phnom penh", "siem reap", "sihanoukville", "techo",
     "angkor", "ssca", "air cambodia", "cambodia airways", "sky angkor",
-    "lanmei", "khmer", "pnh", "sai", "kos", "kti",
+    "lanmei", "khmer", "pnh", "sai", "kos", "kti", "c909", "arj21",
     "柬埔寨", "金边", "暹粒", "西港", "西哈努克", "德崇", "吴哥",
-    "柬航", "柬国航", "天空吴哥", "澜湄", "中柬", "柬中", "柬华",
+    "柬航", "柬国航", "天空吴哥", "澜湄", "中柬", "柬中", "柬华", "高棉",
+]
+
+# 民航与行业动态必须包含行业核心词，杜绝咖啡厂、军方冲突等无关新闻混入
+INDUSTRY_REQUIRED_KEYWORDS = [
+    "airport", "aviation", "airline", "flight", "route", "cargo", "passenger",
+    "ssca", "iata", "cata", "travel agent", "travel agency", "tour operator",
+    "charter", "ticketing", "gds", "amadeus", "sabre", "travelsky", "c909",
+    "arj21", "air cambodia", "cambodia airways", "sky angkor", "lanmei",
+    "china eastern", "china southern", "xiamenair", "spring airlines",
+    "airasia", "thai airways", "vietnam airlines", "singapore airlines",
+    "机场", "民航", "航空", "航司", "航班", "航线", "复航", "增班", "包机",
+    "首航", "交付", "客机", "货运", "客运", "票务", "代理人", "机票",
+    "旅行社", "旅游团", "组团", "老年游", "银发游", "出境游", "采风",
+    "免签", "落地签", "过境", "德崇", "吴哥机场", "柬国航", "柬航",
+    "东航", "南航", "厦航", "春秋航空", "国航", "海航", "深航", "川航",
 ]
 
 
@@ -83,7 +97,7 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
-def is_valid_and_relevant(title: str, source: str = "") -> bool:
+def is_valid_and_relevant(title: str, source: str = "", category: str = "") -> bool:
     clean = title.strip()
     if len(clean) < 6:
         return False
@@ -96,11 +110,18 @@ def is_valid_and_relevant(title: str, source: str = "") -> bool:
         if noise in lower_text:
             return False
 
-    return any(kw in lower_text for kw in RELEVANCE_KEYWORDS)
+    if not any(kw in lower_text for kw in RELEVANCE_KEYWORDS):
+        return False
+
+    # 严格把关“民航与行业动态”板块纯度，剔除咖啡加工厂、边境军方等非行业新闻
+    if category == "民航与行业动态":
+        if not any(kw in lower_text for kw in INDUSTRY_REQUIRED_KEYWORDS):
+            return False
+
+    return True
 
 
 def entry_datetime(entry: Any) -> datetime | None:
-    """Return RSS publication time as timezone-aware datetime."""
     value = getattr(entry, "published", None) or getattr(entry, "updated", None)
     if value:
         try:
@@ -123,8 +144,8 @@ def entry_datetime(entry: Any) -> datetime | None:
     return None
 
 
-def is_recent_news(entry: Any, max_hours: int = 24) -> bool:
-    """Strictly keep news within the last 24 hours."""
+def is_recent_news(entry: Any, max_hours: int = 36) -> bool:
+    """Keep news within 36 hours so important evening/overnight news is never missed."""
     published = entry_datetime(entry)
     if published is None:
         return False
@@ -134,6 +155,17 @@ def is_recent_news(entry: Any, max_hours: int = 24) -> bool:
 
 def has_chinese(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+
+
+def clean_markdown_symbols(text: str) -> str:
+    """Remove ### and ** markdown formatting symbols while keeping clean layout and 【】."""
+    lines = []
+    for line in text.splitlines():
+        cleaned = re.sub(r"^#{1,6}\s*", "", line)
+        cleaned = cleaned.replace("**", "")
+        cleaned = re.sub(r"^\s*[\*\-]\s+", "", cleaned)
+        lines.append(cleaned)
+    return "\n".join(lines).strip()
 
 
 def gemini_generate(prompt: str, timeout: int = 45) -> str:
@@ -146,7 +178,6 @@ def gemini_generate(prompt: str, timeout: int = 45) -> str:
             f"https://generativelanguage.googleapis.com/v1beta/"
             f"models/{model}:generateContent"
         )
-        # 对每个模型最多尝试 2 次（应对 503 临时拥堵）
         for attempt in range(2):
             try:
                 response = requests.post(
@@ -192,8 +223,9 @@ def translate_titles_to_zh(items: list[dict[str, str]]) -> list[dict[str, str]]:
 
     lines = "\n".join(f"{i}: {items[i]['标题']}" for i in indexes)
     prompt = (
-        "请把以下英文新闻标题准确翻译为简练中文，保留航空公司名称、机场代码（如PNH/SAI/KOS/KTI）、"
-        "政府或协会简称（如SSCA/CATA/IATA）。严格按“序号: 中文标题”逐行返回，不要添加任何解释或多余符号：\n"
+        "请把以下英文新闻标题准确翻译为简练中文，保留航空公司名称、机型代码（如C909）、"
+        "机场代码（如PNH/SAI/KOS/KTI）、政府或协会简称（如SSCA/CATA/IATA）。"
+        "严格按“序号: 中文标题”逐行返回，不要添加任何解释或多余符号：\n"
         + lines
     )
     try:
@@ -221,60 +253,71 @@ def build_feed_url(query: str, language: str = "en-US") -> str:
 
 
 def get_feed_configs() -> list[dict[str, Any]]:
+    # 严格保持“中文媒体头条”、“经贸与旅游”、“民航与行业动态”三大固定板块
     return [
+        # 1. 中文媒体头条（覆盖柬华日报、柬中时报、柬埔寨头条、柬埔寨商业观察、华商日报、高棉日报等）
         {
-            "category": "柬华中文媒体头条",
+            "category": "中文媒体头条",
             "url": build_feed_url(
-                '("柬华日报" OR "柬中时报" OR "柬中時報" OR "柬埔寨通" OR "高棉日报") '
-                '(Cambodia OR 柬埔寨) when:1d',
+                '("柬华日报" OR "柬中时报" OR "柬中時報" OR "柬埔寨头条" OR '
+                '"柬埔寨商业观察" OR "华商日报" OR "高棉日报" OR "柬埔寨通") '
+                '(Cambodia OR 柬埔寨) when:2d',
                 "zh-CN",
             ),
-            "limit": 10,
+            "limit": 12,
         },
         {
-            "category": "民航与机场动态",
+            "category": "中文媒体头条",
             "url": build_feed_url(
-                '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "Sihanoukville" OR '
-                '"Techo International Airport" OR "Siem Reap Angkor" OR "SSCA" OR '
-                '柬埔寨 OR 金边 OR 暹粒 OR 西港 OR 德崇国际机场) '
-                '(airport OR aviation OR flight OR airline OR route OR cargo OR '
-                'passenger OR IATA OR 民航 OR 机场 OR 航线 OR 航班 OR 复航 OR 增班 OR 客运 OR 货运) when:1d'
+                '(site:cc-times.com OR site:jianhuadaily.com OR site:58cam.com) '
+                '(柬埔寨 OR 金边 OR 暹粒) when:2d',
+                "zh-CN",
+            ),
+            "limit": 8,
+        },
+        # 2. 经贸与旅游（覆盖高棉时报、金边邮报、新鲜新闻网、柬埔寨新闻部AKP、柬埔寨日报及国内涉柬旅游）
+        {
+            "category": "经贸与旅游",
+            "url": build_feed_url(
+                '(Cambodia OR "Phnom Penh" OR "Siem Reap") '
+                '(economy OR trade OR investment OR tourism OR tourist OR "Ministry of Tourism" '
+                'OR "Ministry of Commerce" OR "Ministry of Information") '
+                '(site:khmertimeskh.com OR site:phnompenhpost.com OR site:freshnewsasia.com '
+                'OR site:akp.gov.kh OR site:cambodiadaily.com OR site:tourism.gov.kh) when:2d'
             ),
             "limit": 12,
         },
         {
-            "category": "航司、代理人与旅行社动态",
-            "url": build_feed_url(
-                '("Air Cambodia" OR "Cambodia Angkor Air" OR "Cambodia Airways" OR '
-                '"Sky Angkor" OR "Lanmei Airlines" OR "China Eastern" OR "China Southern" '
-                'OR "XiamenAir" OR "Spring Airlines" OR "CATA" OR "travel agent" OR '
-                '"travel agency" OR "tour operator" OR "charter flight" OR '
-                '柬埔寨航空 OR 柬埔寨国家航空 OR 东航 OR 南航 OR 厦航 OR 春秋航空 OR 旅行社 OR 包机) '
-                '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "Sihanoukville" OR 柬埔寨 OR 金边 OR 暹粒) when:1d'
-            ),
-            "limit": 12,
-        },
-        {
-            "category": "国内涉柬旅游与中柬动态",
+            "category": "经贸与旅游",
             "url": build_feed_url(
                 '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥窟") '
-                '("旅行社" OR "旅游团" OR "老年游" OR "银发游" OR "组团" OR "出境游" OR '
-                '"包机" OR "直飞" OR "免签" OR "落地签" OR "游客" OR "文旅" OR "航班") when:1d',
+                '("贸易" OR "经济" OR "投资" OR "旅游" OR "游客" OR "采风" OR '
+                '"推介" OR "免签" OR "落地签" OR "双边") when:2d',
                 "zh-CN",
             ),
             "limit": 10,
         },
+        # 3. 民航与行业动态（全面覆盖机场、航司、C909/机队、代理人、旅行社、包机、老年游等）
         {
-            "category": "经济环境与政策",
+            "category": "民航与行业动态",
             "url": build_feed_url(
-                '(Cambodia tourism OR Cambodia economy OR "Ministry of Tourism" '
-                'OR "Ministry of Commerce" OR "Ministry of Economy and Finance" '
-                'OR 柬埔寨旅游 OR 柬埔寨经济) '
-                '(site:akp.gov.kh OR site:khmertimeskh.com OR '
-                'site:phnompenhpost.com OR site:tourism.gov.kh OR '
-                'site:freshnewsasia.com OR site:cc-times.com OR site:jianhuadaily.com) when:1d'
+                '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "Sihanoukville" OR '
+                '"Techo International Airport" OR "Siem Reap Angkor" OR "SSCA") '
+                '(airport OR aviation OR airline OR flight OR route OR cargo OR '
+                'passenger OR C909 OR "Air Cambodia" OR "Cambodia Airways" OR '
+                '"Sky Angkor" OR "Lanmei" OR "CATA" OR "travel agent" OR "travel agency") when:2d'
             ),
-            "limit": 10,
+            "limit": 12,
+        },
+        {
+            "category": "民航与行业动态",
+            "url": build_feed_url(
+                '("柬埔寨" OR "金边" OR "暹粒" OR "西港" OR "德崇国际机场" OR "柬国航" OR "柬埔寨航空") '
+                '("民航" OR "航空" OR "航线" OR "航班" OR "复航" OR "增班" OR "交付" OR '
+                '"C909" OR "包机" OR "旅行社" OR "老年游" OR "组团" OR "机票" OR "代理人") when:2d',
+                "zh-CN",
+            ),
+            "limit": 12,
         },
     ]
 
@@ -282,7 +325,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
 def collect_news() -> list[dict[str, str]]:
     import feedparser
 
-    log(f"开始采集柬埔寨及区域市场动态（严格限定24小时内）：{TODAY}")
+    log(f"开始采集柬埔寨及区域市场动态（覆盖36小时内防漏筛）：{TODAY}")
     headers = {"User-Agent": "Mozilla/5.0 MarketAgent/1.0"}
     collected: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -297,7 +340,7 @@ def collect_news() -> list[dict[str, str]]:
             count = 0
 
             for entry in feed.entries:
-                if not is_recent_news(entry, max_hours=24):
+                if not is_recent_news(entry, max_hours=36):
                     continue
                 raw_title = str(getattr(entry, "title", "")).strip()
                 if not raw_title:
@@ -307,8 +350,7 @@ def collect_news() -> list[dict[str, str]]:
                 source = getattr(entry, "source", None)
                 source_name = getattr(source, "title", "") if source else ""
 
-                if not is_valid_and_relevant(clean_title, source_name):
-                    log(f"  [过滤无效或无关新闻] {clean_title}")
+                if not is_valid_and_relevant(clean_title, source_name, cfg["category"]):
                     continue
 
                 dedupe_key = re.sub(r"\W+", "", clean_title.lower())
@@ -331,17 +373,19 @@ def collect_news() -> list[dict[str, str]]:
                 if count >= cfg["limit"]:
                     break
 
-            log(f"  {cfg['category']}：采集 {count} 条")
+            log(f"  {cfg['category']}：本批次采集 {count} 条")
         except Exception as exc:
             log(f"[警告] {cfg['category']}采集失败：{exc}")
 
-    log(f"采集完成，共获得 {len(collected)} 条24小时内高相关去重新闻。")
+    # 按发布时间倒序排列，确保最新资讯排在最前
+    collected.sort(key=lambda x: x["发布时间"], reverse=True)
+    log(f"采集完成，共获得 {len(collected)} 条高相关去重新闻。")
     return collected
 
 
 def make_analysis(items: list[dict[str, str]]) -> str:
     if not items:
-        return "截至本次采集，过去24小时内暂未检索到新增市场动态。"
+        return "截至本次采集，暂未检索到符合时间范围的新增市场动态。"
     if not GEMINI_KEY:
         return "未配置 GEMINI_API_KEY，以下为新闻原始列表，暂无AI综述。"
 
@@ -351,20 +395,26 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         for i, n in enumerate(items, 1)
     )
     prompt = f"""
-你是中国航空公司驻柬埔寨市场分析人员。请根据以下过去24小时内的新闻，撰写《柬埔寨航空与市场动态日报》。
+你是中国航空公司驻柬埔寨市场分析人员。请根据以下新闻，撰写市场动态综述。
 报告日期：{TODAY}（柬埔寨时间）。
-要求：
-1. 只依据所给新闻，不得编造事实、数据、航班或政策。
-2. 中文输出，约400—700字。
-3. 分为“柬埔寨宏观经济与政策”“柬埔寨民航与机场”“航司、代理人与国内赴柬旅游动态”“对金边航线市场的影响”四部分。
-4. 对新闻事实与分析判断明确区分；信息不足时注明“需进一步核实”。
-5. 重点关注金边（PNH/KTI）、暹粒（SAI）、西哈努克港（KOS）机场，以及中柬航线、组团游（含老年游/包机）、客货运及渠道代理动态。
+严格格式要求：
+1. 不要输出“报告日期”“报告人”“柬埔寨航空与市场动态日报”等标题落款，直接从正文第一部分开始。
+2. 严禁使用任何 Markdown 符号（严禁出现 ###、**、*、- 等符号），可使用【】标注要点标题（如【贸易数据】【航线动态】【分析判断】）。
+3. 分为四个部分，小标题直接写：
+一、柬埔寨宏观经济与政策
+二、柬埔寨民航与机场
+三、行业动态（航司、代理人与旅行社）
+四、对金边航线市场的影响
+4. 只依据所给新闻，不得编造事实、数据、航班或政策；信息不足时注明“需进一步核实”。中文输出，约450—750字。
+
 新闻列表：
 {news_text}
 """
     try:
         result = gemini_generate(prompt, timeout=60)
-        return result or "AI未生成综述，请查看新闻列表。"
+        if not result:
+            return "AI未生成综述，请查看新闻列表。"
+        return clean_markdown_symbols(result)
     except Exception as exc:
         safe_err = re.sub(r"(key=)[^&\s\"']+", r"\1***", str(exc))
         if GEMINI_KEY:
@@ -373,53 +423,20 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         return f"AI综述暂不可用（原因：{safe_err[:140]}），以下为今日采集的分类新闻动态列表。"
 
 
-def save_reports(items: list[dict[str, str]], analysis: str) -> None:
-    import pandas as pd
-    from docx import Document
-
+def render_report_html(
+    date_str: str,
+    update_time_str: str,
+    count: int,
+    analysis: str,
+    items: list[dict[str, str]],
+    archive_links_html: str = "",
+    is_archive_page: bool = False,
+) -> str:
     categories = [
-        "柬华中文媒体头条",
-        "民航与机场动态",
-        "航司、代理人与旅行社动态",
-        "国内涉柬旅游与中柬动态",
-        "经济环境与政策",
+        "中文媒体头条",
+        "经贸与旅游",
+        "民航与行业动态",
     ]
-
-    json_path = REPORTS_DIR / f"daily_{TODAY}.json"
-    latest_path = REPORTS_DIR / "latest.json"
-    payload = {
-        "date": TODAY,
-        "generated_at": NOW_KH.isoformat(),
-        "timezone": "Asia/Phnom_Penh",
-        "count": len(items),
-        "analysis": analysis,
-        "news": items,
-    }
-    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
-    json_path.write_text(serialized, encoding="utf-8")
-    latest_path.write_text(serialized, encoding="utf-8")
-
-    if items:
-        xlsx_path = REPORTS_DIR / f"柬埔寨每日动态_{TODAY}.xlsx"
-        pd.DataFrame(items).to_excel(xlsx_path, index=False)
-
-    doc = Document()
-    doc.add_heading(f"柬埔寨航空与市场动态日报（{TODAY}）", 0)
-    doc.add_paragraph(f"生成时间：{NOW_KH.strftime('%Y-%m-%d %H:%M')}（柬埔寨时间）")
-    doc.add_heading("一、市场动态综述", level=1)
-    doc.add_paragraph(analysis)
-    for category in categories:
-        category_items = [n for n in items if n["分类"] == category]
-        if category_items:
-            doc.add_heading(category, level=1)
-            for news in category_items:
-                p = doc.add_paragraph()
-                p.add_run(news["标题"]).bold = True
-                p.add_run(f"（{news['来源']}，{news['发布时间']}）")
-                if news["链接"]:
-                    p.add_run(f"\n{news['链接']}")
-    docx_path = REPORTS_DIR / f"柬埔寨每日动态_{TODAY}.docx"
-    doc.save(docx_path)
 
     html_items = []
     for category in categories:
@@ -442,30 +459,131 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
         html_items.append("</ul>")
 
     analysis_html = html.escape(analysis).replace("\n", "<br>")
-    page = f"""<!doctype html>
+    back_link = (
+        '<p><a href="../index.html">← 返回最新一期日报</a></p>'
+        if is_archive_page
+        else ""
+    )
+
+    return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>柬埔寨每日动态</title>
+<title>柬埔寨每日动态（{date_str}）</title>
 <style>
-body{{font-family:Arial,'Microsoft YaHei',sans-serif;max-width:900px;margin:24px auto;padding:0 16px;color:#243044;line-height:1.7}}
+body{{font-family:Arial,'Microsoft YaHei',sans-serif;max-width:900px;margin:24px auto;padding:0 16px;color:#243044;line-height:1.75}}
 h1{{color:#174a7e}} h2{{border-left:4px solid #2878b8;padding-left:10px;margin-top:28px}}
-.summary{{background:#f0f6fc;padding:16px;border-radius:8px;margin:18px 0}}
+.summary{{background:#f0f6fc;padding:18px;border-radius:8px;margin:18px 0}}
+.archive{{background:#f8f9fa;padding:14px 18px;border-radius:8px;margin-top:32px;border:1px solid #e2e8f0}}
+.archive a{{margin-right:14px;display:inline-block;margin-bottom:6px}}
 li{{margin:12px 0}} small{{display:block;color:#687789}} a{{color:#145da0;text-decoration:none}}
 footer{{margin-top:36px;color:#888;font-size:12px}}
 </style>
 </head>
 <body>
+{back_link}
 <h1>柬埔寨每日动态</h1>
-<p>报告日期：{TODAY}｜更新时间：{NOW_KH.strftime('%H:%M')}（柬埔寨时间）｜24小时内新闻数量：{len(items)}</p>
-<div class="summary"><strong>今日核心动态综述</strong><br>{analysis_html}</div>
-{''.join(html_items) if html_items else '<p>过去24小时内暂未监测到新增新闻。</p>'}
+<p>报告日期：{date_str}｜更新时间：{update_time_str}（柬埔寨时间）｜新闻数量：{count}</p>
+<div class="summary"><strong>今日核心动态综述</strong><br><br>{analysis_html}</div>
+{''.join(html_items) if html_items else '<p>暂未监测到符合条件的新增新闻。</p>'}
+{archive_links_html}
 <footer>本页面由 MarketAgent 自动生成。新闻内容以原始来源为准，分析仅供内部市场研判参考。</footer>
 </body>
 </html>"""
-    (DOCS_DIR / "index.html").write_text(page, encoding="utf-8")
-    log("Excel、Word、JSON及网页报告已生成。")
+
+
+def save_reports(items: list[dict[str, str]], analysis: str) -> None:
+    import pandas as pd
+    from docx import Document
+
+    categories = [
+        "中文媒体头条",
+        "经贸与旅游",
+        "民航与行业动态",
+    ]
+
+    # 1. 保存当日独立 JSON（包含时间戳存档 + 当日最新，绝不覆盖历史日期）
+    run_stamp = NOW_KH.strftime("%Y-%m-%d_%H%M")
+    daily_json_path = REPORTS_DIR / f"daily_{TODAY}.json"
+    archive_json_path = REPORTS_DIR / f"daily_{run_stamp}.json"
+    latest_path = REPORTS_DIR / "latest.json"
+
+    payload = {
+        "date": TODAY,
+        "generated_at": NOW_KH.isoformat(),
+        "timezone": "Asia/Phnom_Penh",
+        "count": len(items),
+        "analysis": analysis,
+        "news": items,
+    }
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+    daily_json_path.write_text(serialized, encoding="utf-8")
+    archive_json_path.write_text(serialized, encoding="utf-8")
+    latest_path.write_text(serialized, encoding="utf-8")
+
+    # 2. 保存 Excel
+    if items:
+        xlsx_path = REPORTS_DIR / f"柬埔寨每日动态_{TODAY}.xlsx"
+        pd.DataFrame(items).to_excel(xlsx_path, index=False)
+
+    # 3. 保存 Word
+    doc = Document()
+    doc.add_heading(f"柬埔寨每日动态（{TODAY}）", 0)
+    doc.add_paragraph(f"生成时间：{NOW_KH.strftime('%Y-%m-%d %H:%M')}（柬埔寨时间）")
+    doc.add_heading("今日核心动态综述", level=1)
+    doc.add_paragraph(analysis)
+    for category in categories:
+        category_items = [n for n in items if n["分类"] == category]
+        if category_items:
+            doc.add_heading(category, level=1)
+            for news in category_items:
+                p = doc.add_paragraph()
+                p.add_run(news["标题"]).bold = True
+                p.add_run(f"（{news['来源']}，{news['发布时间']}）")
+                if news["链接"]:
+                    p.add_run(f"\n{news['链接']}")
+    docx_path = REPORTS_DIR / f"柬埔寨每日动态_{TODAY}.docx"
+    doc.save(docx_path)
+
+    # 4. 生成当日独立历史归档网页（docs/archive/YYYY-MM-DD.html），确保历史推送永不被覆盖
+    archive_file = ARCHIVE_DIR / f"{TODAY}.html"
+    archive_page = render_report_html(
+        date_str=TODAY,
+        update_time_str=NOW_KH.strftime("%H:%M"),
+        count=len(items),
+        analysis=analysis,
+        items=items,
+        is_archive_page=True,
+    )
+    archive_file.write_text(archive_page, encoding="utf-8")
+
+    # 扫描所有历史归档页面，生成历史日报导航栏
+    archive_files = sorted(ARCHIVE_DIR.glob("*.html"), reverse=True)
+    archive_links = ""
+    if archive_files:
+        links = [
+            f'<a href="archive/{f.name}">{f.stem}</a>'
+            for f in archive_files[:30]
+        ]
+        archive_links = (
+            '<div class="archive"><strong>往期日报归档（点击查看历史推送）：</strong><br><br>'
+            + "".join(links)
+            + "</div>"
+        )
+
+    # 5. 更新主页 docs/index.html（展示今日最新 + 底部附带所有历史推送入口）
+    index_page = render_report_html(
+        date_str=TODAY,
+        update_time_str=NOW_KH.strftime("%H:%M"),
+        count=len(items),
+        analysis=analysis,
+        items=items,
+        archive_links_html=archive_links,
+        is_archive_page=False,
+    )
+    (DOCS_DIR / "index.html").write_text(index_page, encoding="utf-8")
+    log("Excel、Word、JSON及历史归档网页报告已全部生成。")
 
 
 def build() -> None:
@@ -498,9 +616,9 @@ def notify() -> None:
 
     count = int(report.get("count", 0) or 0)
     if count == 0:
-        msg_text = "过去24小时暂未监测到新的柬埔寨民航与政经动态，点击可查看页面详情"
+        msg_text = "今日暂未监测到新的柬埔寨民航与政经动态，点击可查看页面详情"
     else:
-        msg_text = f"今日已更新{count}条柬埔寨24小时内最新动态，点击本卡片查看完整内容"
+        msg_text = f"今日已更新{count}条柬埔寨最新市场动态，点击本卡片查看完整内容"
 
     wx_base = "".join(
         chr(c)
@@ -509,17 +627,17 @@ def notify() -> None:
             119, 101, 105, 120, 105, 110, 46, 113, 113, 46, 99, 111, 109,
         ]
     )
-    site_url = (
-        "".join(
-            chr(c)
-            for c in [
-                104, 116, 116, 112, 115, 58, 47, 47, 119, 117, 102, 117,
-                106, 105, 97, 110, 57, 50, 46, 103, 105, 116, 104, 117,
-                98, 46, 105, 111,
-            ]
-        )
-        + "/MarketAgent/"
+    site_base = "".join(
+        chr(c)
+        for c in [
+            104, 116, 116, 112, 115, 58, 47, 47, 119, 117, 102, 117,
+            106, 105, 97, 110, 57, 50, 46, 103, 105, 116, 104, 117,
+            98, 46, 105, 111,
+        ]
     )
+    # 微信推送卡片直接指向当日独立存档链接（如 .../archive/2026-12-10.html），
+    # 这样以后点开昨天的微信历史卡片，看到的永远是当天的报告，不会被覆盖！
+    target_url = f"{site_base}/MarketAgent/archive/{report_date}.html?v={int(NOW_KH.timestamp())}"
 
     token_res = requests.get(
         f"{wx_base}/cgi-bin/token",
@@ -534,7 +652,6 @@ def notify() -> None:
     if not access_token:
         raise RuntimeError(f"获取微信 access_token 失败：{token_res}")
 
-    target_url = f"{site_url}?v={int(NOW_KH.timestamp())}"
     payload = {
         "touser": WX_OPENID,
         "template_id": WX_TEMPLATE_ID,
@@ -552,7 +669,7 @@ def notify() -> None:
     ).json()
     if push_res.get("errcode") != 0:
         raise RuntimeError(f"微信测试号推送失败：{push_res}")
-    log(f"微信测试号推送成功：日期={report_date}，新闻={count}条。")
+    log(f"微信测试号推送成功：日期={report_date}，新闻={count}条，独立链接={target_url}")
 
 
 def main() -> int:
