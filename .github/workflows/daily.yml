@@ -31,7 +31,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests feedparser pandas openpyxl python-docx
+          pip install -r requirements.txt
 
       - name: Collect news and build reports
         env:
