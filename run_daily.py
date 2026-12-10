@@ -40,14 +40,32 @@ WX_OPENID = os.getenv("WX_OPENID", "").strip()
 WX_TEMPLATE_ID = os.getenv("WX_TEMPLATE_ID", "").strip()
 
 GNEWS_BASE = "https://news.google.com/rss/search?q="
-GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/"
-    "models/gemini-4-hydrogen:generateContent"
-)
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-4-hydrogen",
+]
+
+# 过滤图片附件、无效乱码或纯数字测试标题
+INVALID_TITLE_PATTERNS = [
+    r"^[a-zA-Z0-9_\-\.\(\)\s]+$",  # 纯英文数字符号无语义短词（如 IMG_001）
+    r"^[\u4e00-\u9fff]{1,3}\d+\s*(\(\d+\))?$",  # 如 小林3 (1)
+    r"^(图片|附件|未命名|测试|无标题|image|photo|attachment)",
+]
 
 
 def log(message: str) -> None:
     print(message, flush=True)
+
+
+def is_valid_title(title: str) -> bool:
+    clean = title.strip()
+    if len(clean) < 6:
+        return False
+    for pattern in INVALID_TITLE_PATTERNS:
+        if re.match(pattern, clean, re.IGNORECASE):
+            return False
+    return True
 
 
 def entry_datetime(entry: Any) -> datetime | None:
@@ -74,13 +92,13 @@ def entry_datetime(entry: Any) -> datetime | None:
     return None
 
 
-def is_recent_news(entry: Any, max_hours: int = 36) -> bool:
-    """Keep recent news only; undated entries are excluded to avoid stale news."""
+def is_recent_news(entry: Any, max_hours: int = 24) -> bool:
+    """Strictly keep news within the last 24 hours."""
     published = entry_datetime(entry)
     if published is None:
         return False
     age_hours = (NOW_KH - published).total_seconds() / 3600
-    return -2 <= age_hours <= max_hours
+    return -1 <= age_hours <= max_hours
 
 
 def has_chinese(text: str) -> bool:
@@ -89,46 +107,67 @@ def has_chinese(text: str) -> bool:
 
 def gemini_generate(prompt: str, timeout: int = 45) -> str:
     if not GEMINI_KEY:
-        return ""
-    response = requests.post(
-        GEMINI_URL,
-        headers={
-            "x-goog-api-key": GEMINI_KEY,
-            "Content-Type": "application/json",
-        },
-        json={"contents": [{"parts": [{"text": prompt}]}]},
-        timeout=timeout,
-    )
-    if response.status_code != 200:
-        raise RuntimeError(f"Gemini接口返回状态码 {response.status_code}")
-    payload = response.json()
-    candidates = payload.get("candidates") or []
-    if not candidates:
-        raise RuntimeError("Gemini未返回候选内容")
-    parts = candidates[0].get("content", {}).get("parts", [])
-    return "\n".join(p.get("text", "") for p in parts).strip()
+        raise RuntimeError("环境变量 GEMINI_API_KEY 为空，请检查 GitHub Secrets 配置")
+
+    last_err = ""
+    for model in GEMINI_MODELS:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/"
+            f"models/{model}:generateContent"
+        )
+        try:
+            response = requests.post(
+                url,
+                headers={
+                    "x-goog-api-key": GEMINI_KEY,
+                    "Content-Type": "application/json",
+                },
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=timeout,
+            )
+            if response.status_code == 200:
+                payload = response.json()
+                candidates = payload.get("candidates") or []
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    text = "\n".join(p.get("text", "") for p in parts).strip()
+                    if text:
+                        log(f"Gemini 调用成功（使用模型：{model}）")
+                        return text
+            else:
+                err_detail = response.text[:200].replace("\n", " ")
+                last_err = f"模型 {model} 返回状态码 {response.status_code}：{err_detail}"
+        except Exception as exc:
+            last_err = f"模型 {model} 请求异常：{exc}"
+
+    raise RuntimeError(last_err or "所有 Gemini 备选模型均调用失败")
 
 
 def translate_titles_to_zh(items: list[dict[str, str]]) -> list[dict[str, str]]:
     indexes = [i for i, item in enumerate(items) if not has_chinese(item["标题"])]
-    if not indexes or not GEMINI_KEY:
+    if not indexes:
+        return items
+    if not GEMINI_KEY:
+        log("[警告] 未配置 GEMINI_API_KEY，跳过英文标题翻译。")
         return items
 
     lines = "\n".join(f"{i}: {items[i]['标题']}" for i in indexes)
     prompt = (
-        "请把以下新闻标题准确翻译为简练中文，保留航空公司、机场代码、"
-        "政府部门名称。严格按“序号: 中文标题”逐行返回，不要添加解释：\n"
+        "请把以下英文新闻标题准确翻译为简练中文，保留航空公司名称、机场代码（如PNH/SAI/KOS/KTI）、"
+        "政府或协会简称（如SSCA/CATA/IATA）。严格按“序号: 中文标题”逐行返回，不要添加任何解释或多余符号：\n"
         + lines
     )
     try:
         reply = gemini_generate(prompt)
+        translated_count = 0
         for line in reply.splitlines():
             match = re.match(r"^\s*(\d+)\s*[:：]\s*(.+?)\s*$", line)
             if match:
                 idx = int(match.group(1))
                 if 0 <= idx < len(items):
                     items[idx]["标题"] = match.group(2)
-        log("英文新闻标题翻译处理完成。")
+                    translated_count += 1
+        log(f"英文新闻标题翻译处理完成，成功翻译 {translated_count}/{len(indexes)} 条。")
     except Exception as exc:
         log(f"[警告] 标题翻译失败，保留原文：{exc}")
     return items
@@ -148,7 +187,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             "category": "中文媒体头条",
             "url": build_feed_url(
                 '("柬华日报" OR "柬中时报" OR "柬中時報" OR "柬埔寨通") '
-                '(Cambodia OR 柬埔寨) when:2d',
+                '(Cambodia OR 柬埔寨) when:1d',
                 "zh-CN",
             ),
             "limit": 10,
@@ -156,34 +195,35 @@ def get_feed_configs() -> list[dict[str, Any]]:
         {
             "category": "民航与机场动态",
             "url": build_feed_url(
-                '("SSCA" OR "Techo International Airport" OR '
-                '"Siem Reap Angkor International Airport" OR '
-                '"Sihanoukville airport" OR "Cambodia aviation" OR IATA OR CATA '
-                'OR Amadeus OR Sabre OR Travelport OR TravelSky OR '
-                '柬埔寨民航 OR 德崇国际机场 OR 暹粒机场 OR 西港机场 OR '
-                '东航 OR 南航 OR 厦航 OR 春秋航空 OR 柬埔寨航空 OR '
-                '柬埔寨国家航空) Cambodia when:2d',
+                '(Cambodia OR "Phnom Penh" OR "Siem Reap" OR Sihanoukville OR '
+                '"Techo International Airport" OR "Siem Reap Angkor" OR '
+                '柬埔寨 OR 金边 OR 暹粒 OR 西港 OR 德崇国际机场) '
+                '(airport OR aviation OR flight OR airline OR SSCA OR IATA OR '
+                '民航 OR 机场 OR 航线 OR 航班 OR 复航 OR 增班 OR 客运 OR 货运) when:1d'
             ),
             "limit": 12,
         },
         {
-            "category": "竞争航司动态",
+            "category": "航司、代理人与旅行社动态",
             "url": build_feed_url(
-                '("China Eastern" OR "China Southern" OR XiamenAir OR '
-                '"Spring Airlines" OR "Air Cambodia" OR "Cambodia Angkor Air" '
-                'OR "Cambodia Airways" OR "Sky Angkor") '
-                '(Cambodia OR Phnom Penh OR Siem Reap) when:2d'
+                '("Air Cambodia" OR "Cambodia Angkor Air" OR "Cambodia Airways" OR '
+                '"Sky Angkor" OR "Lanmei Airlines" OR "China Eastern" OR "China Southern" '
+                'OR XiamenAir OR "Spring Airlines" OR CATA OR "travel agent" OR '
+                '"travel agency" OR "tour operator" OR ticketing OR GDS OR Amadeus OR '
+                'Sabre OR TravelSky OR 柬埔寨航空 OR 柬埔寨国家航空 OR 旅行社 OR 票务代理) '
+                '(Cambodia OR "Phnom Penh" OR "Siem Reap" OR 柬埔寨 OR 金边) when:1d'
             ),
-            "limit": 10,
+            "limit": 12,
         },
         {
             "category": "经济环境与旅游",
             "url": build_feed_url(
                 '(Cambodia tourism OR Cambodia economy OR "Ministry of Tourism" '
-                'OR "Ministry of Commerce" OR "Ministry of Economy and Finance") '
+                'OR "Ministry of Commerce" OR "Ministry of Economy and Finance" '
+                'OR 柬埔寨旅游 OR 柬埔寨经济) '
                 '(site:akp.gov.kh OR site:khmertimeskh.com OR '
                 'site:phnompenhpost.com OR site:tourism.gov.kh OR '
-                'site:freshnewsasia.com) when:2d'
+                'site:freshnewsasia.com OR site:cc-times.com OR site:jianhuadaily.com) when:1d'
             ),
             "limit": 10,
         },
@@ -193,7 +233,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
 def collect_news() -> list[dict[str, str]]:
     import feedparser
 
-    log(f"开始采集柬埔寨及区域市场动态：{TODAY}")
+    log(f"开始采集柬埔寨及区域市场动态（严格限定24小时内）：{TODAY}")
     headers = {"User-Agent": "Mozilla/5.0 MarketAgent/1.0"}
     collected: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -208,12 +248,17 @@ def collect_news() -> list[dict[str, str]]:
             count = 0
 
             for entry in feed.entries:
-                if not is_recent_news(entry):
+                if not is_recent_news(entry, max_hours=24):
                     continue
                 raw_title = str(getattr(entry, "title", "")).strip()
                 if not raw_title:
                     continue
                 clean_title = raw_title.rsplit(" - ", 1)[0].strip()
+
+                if not is_valid_title(clean_title):
+                    log(f"  [过滤无效标题] {clean_title}")
+                    continue
+
                 dedupe_key = re.sub(r"\W+", "", clean_title.lower())
                 if not dedupe_key or dedupe_key in seen:
                     continue
@@ -240,13 +285,13 @@ def collect_news() -> list[dict[str, str]]:
         except Exception as exc:
             log(f"[警告] {cfg['category']}采集失败：{exc}")
 
-    log(f"采集完成，共获得 {len(collected)} 条去重新闻。")
+    log(f"采集完成，共获得 {len(collected)} 条24小时内去重新闻。")
     return collected
 
 
 def make_analysis(items: list[dict[str, str]]) -> str:
     if not items:
-        return "截至本次采集，暂未检索到符合时间范围的新增新闻。"
+        return "截至本次采集，过去24小时内暂未检索到新增市场动态。"
     if not GEMINI_KEY:
         return "未配置 GEMINI_API_KEY，以下为新闻原始列表，暂无AI综述。"
 
@@ -256,14 +301,14 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         for i, n in enumerate(items, 1)
     )
     prompt = f"""
-你是中国航空公司驻柬埔寨市场分析人员。请根据以下新闻，撰写《柬埔寨航空与市场动态日报》。
+你是中国航空公司驻柬埔寨市场分析人员。请根据以下过去24小时内的新闻，撰写《柬埔寨航空与市场动态日报》。
 报告日期：{TODAY}（柬埔寨时间）。
 要求：
 1. 只依据所给新闻，不得编造事实、数据、航班或政策。
 2. 中文输出，约400—700字。
-3. 分为“柬埔寨宏观经济与旅游”“柬埔寨民航与机场”“中国及区域竞争航司”“对金边航线市场的影响”四部分。
+3. 分为“柬埔寨宏观经济与旅游”“柬埔寨民航与机场”“航司、代理人与旅行社动态”“对金边航线市场的影响”四部分。
 4. 对新闻事实与分析判断明确区分；信息不足时注明“需进一步核实”。
-5. 重点关注金边、暹粒、西哈努克港机场，以及中柬航线、旅游、客货运市场。
+5. 重点关注金边（PNH/KTI）、暹粒（SAI）、西哈努克港（KOS）机场，以及中柬航线、旅游、客货运及渠道代理动态。
 新闻列表：
 {news_text}
 """
@@ -275,12 +320,19 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         if GEMINI_KEY:
             safe_err = safe_err.replace(GEMINI_KEY, "***")
         log(f"[警告] Gemini分析失败：{safe_err}")
-        return "AI综述暂不可用，以下为今日采集的分类新闻动态列表。"
+        return f"AI综述暂不可用（原因：{safe_err[:120]}），以下为今日采集的分类新闻动态列表。"
 
 
 def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     import pandas as pd
     from docx import Document
+
+    categories = [
+        "中文媒体头条",
+        "民航与机场动态",
+        "航司、代理人与旅行社动态",
+        "经济环境与旅游",
+    ]
 
     json_path = REPORTS_DIR / f"daily_{TODAY}.json"
     latest_path = REPORTS_DIR / "latest.json"
@@ -305,7 +357,7 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     doc.add_paragraph(f"生成时间：{NOW_KH.strftime('%Y-%m-%d %H:%M')}（柬埔寨时间）")
     doc.add_heading("一、市场动态综述", level=1)
     doc.add_paragraph(analysis)
-    for category in ["中文媒体头条", "民航与机场动态", "竞争航司动态", "经济环境与旅游"]:
+    for category in categories:
         category_items = [n for n in items if n["分类"] == category]
         if category_items:
             doc.add_heading(category, level=1)
@@ -319,7 +371,7 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     doc.save(docx_path)
 
     html_items = []
-    for category in ["中文媒体头条", "民航与机场动态", "竞争航司动态", "经济环境与旅游"]:
+    for category in categories:
         category_items = [n for n in items if n["分类"] == category]
         if not category_items:
             continue
@@ -355,9 +407,9 @@ footer{{margin-top:36px;color:#888;font-size:12px}}
 </head>
 <body>
 <h1>柬埔寨每日动态</h1>
-<p>报告日期：{TODAY}｜更新时间：{NOW_KH.strftime('%H:%M')}（柬埔寨时间）｜新闻数量：{len(items)}</p>
+<p>报告日期：{TODAY}｜更新时间：{NOW_KH.strftime('%H:%M')}（柬埔寨时间）｜24小时内新闻数量：{len(items)}</p>
 <div class="summary"><strong>今日核心动态综述</strong><br>{analysis_html}</div>
-{''.join(html_items) if html_items else '<p>今日暂未监测到符合时间范围的新增新闻。</p>'}
+{''.join(html_items) if html_items else '<p>过去24小时内暂未监测到新增新闻。</p>'}
 <footer>本页面由 MarketAgent 自动生成。新闻内容以原始来源为准，分析仅供内部市场研判参考。</footer>
 </body>
 </html>"""
@@ -395,9 +447,9 @@ def notify() -> None:
 
     count = int(report.get("count", 0) or 0)
     if count == 0:
-        msg_text = "今日暂未监测到新的柬埔寨民航与政经动态，点击可查看页面详情"
+        msg_text = "过去24小时暂未监测到新的柬埔寨民航与政经动态，点击可查看页面详情"
     else:
-        msg_text = f"今日已更新{count}条柬埔寨新闻动态，点击本卡片查看完整内容"
+        msg_text = f"今日已更新{count}条柬埔寨24小时内最新动态，点击本卡片查看完整内容"
 
     wx_base = "".join(
         chr(c)
