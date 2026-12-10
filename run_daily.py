@@ -77,7 +77,6 @@ RELEVANCE_KEYWORDS = [
     "柬航", "柬国航", "天空吴哥", "澜湄", "中柬", "柬中", "柬华", "高棉",
 ]
 
-# 民航与行业动态必须包含行业核心词，杜绝咖啡厂、军方冲突等无关新闻混入
 INDUSTRY_REQUIRED_KEYWORDS = [
     "airport", "aviation", "airline", "flight", "route", "cargo", "passenger",
     "ssca", "iata", "cata", "travel agent", "travel agency", "tour operator",
@@ -87,9 +86,9 @@ INDUSTRY_REQUIRED_KEYWORDS = [
     "airasia", "thai airways", "vietnam airlines", "singapore airlines",
     "机场", "民航", "航空", "航司", "航班", "航线", "复航", "增班", "包机",
     "首航", "交付", "客机", "货运", "客运", "票务", "代理人", "机票",
-    "旅行社", "旅游团", "组团", "老年游", "银发游", "出境游", "采风",
-    "免签", "落地签", "过境", "德崇", "吴哥机场", "柬国航", "柬航",
-    "东航", "南航", "厦航", "春秋航空", "国航", "海航", "深航", "川航",
+    "旅行社", "旅游团", "组团", "老年游", "银发游", "出境游", "首发团",
+    "采风", "免签", "落地签", "过境", "德崇", "吴哥机场", "柬国航", "柬航",
+    "东航", "南航", "厦航", "春秋航空", "国航", "海航", "深航", "川航", "直飞",
 ]
 
 
@@ -113,7 +112,6 @@ def is_valid_and_relevant(title: str, source: str = "", category: str = "") -> b
     if not any(kw in lower_text for kw in RELEVANCE_KEYWORDS):
         return False
 
-    # 严格把关“民航与行业动态”板块纯度，剔除咖啡加工厂、边境军方等非行业新闻
     if category == "民航与行业动态":
         if not any(kw in lower_text for kw in INDUSTRY_REQUIRED_KEYWORDS):
             return False
@@ -145,7 +143,6 @@ def entry_datetime(entry: Any) -> datetime | None:
 
 
 def is_recent_news(entry: Any, max_hours: int = 36) -> bool:
-    """Keep news within 36 hours so important evening/overnight news is never missed."""
     published = entry_datetime(entry)
     if published is None:
         return False
@@ -158,7 +155,6 @@ def has_chinese(text: str) -> bool:
 
 
 def clean_markdown_symbols(text: str) -> str:
-    """Remove ### and ** markdown formatting symbols while keeping clean layout and 【】."""
     lines = []
     for line in text.splitlines():
         cleaned = re.sub(r"^#{1,6}\s*", "", line)
@@ -255,7 +251,7 @@ def build_feed_url(query: str, language: str = "en-US") -> str:
 def get_feed_configs() -> list[dict[str, Any]]:
     # 严格保持“中文媒体头条”、“经贸与旅游”、“民航与行业动态”三大固定板块
     return [
-        # 1. 中文媒体头条（覆盖柬华日报、柬中时报、柬埔寨头条、柬埔寨商业观察、华商日报、高棉日报等）
+        # 1. 中文媒体头条（柬埔寨本地华文媒体）
         {
             "category": "中文媒体头条",
             "url": build_feed_url(
@@ -275,7 +271,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 8,
         },
-        # 2. 经贸与旅游（覆盖高棉时报、金边邮报、新鲜新闻网、柬埔寨新闻部AKP、柬埔寨日报及国内涉柬旅游）
+        # 2. 经贸与旅游（海外英文主流媒体 + 国内省市赴柬经贸文旅合作）
         {
             "category": "经贸与旅游",
             "url": build_feed_url(
@@ -291,13 +287,13 @@ def get_feed_configs() -> list[dict[str, Any]]:
             "category": "经贸与旅游",
             "url": build_feed_url(
                 '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥窟") '
-                '("贸易" OR "经济" OR "投资" OR "旅游" OR "游客" OR "采风" OR '
-                '"推介" OR "免签" OR "落地签" OR "双边") when:2d',
+                '("文旅推介" OR "采风" OR "投资合作" OR "经贸合作" OR "代表团" OR '
+                '"双边贸易" OR "免签" OR "落地签" OR "文旅" OR "合作机会") when:2d',
                 "zh-CN",
             ),
             "limit": 10,
         },
-        # 3. 民航与行业动态（全面覆盖机场、航司、C909/机队、代理人、旅行社、包机、老年游等）
+        # 3. 民航与行业动态（海外民航资讯 + 国内航司/旅行社/包机/老年游动态）
         {
             "category": "民航与行业动态",
             "url": build_feed_url(
@@ -314,7 +310,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             "url": build_feed_url(
                 '("柬埔寨" OR "金边" OR "暹粒" OR "西港" OR "德崇国际机场" OR "柬国航" OR "柬埔寨航空") '
                 '("民航" OR "航空" OR "航线" OR "航班" OR "复航" OR "增班" OR "交付" OR '
-                '"C909" OR "包机" OR "旅行社" OR "老年游" OR "组团" OR "机票" OR "代理人") when:2d',
+                '"C909" OR "包机" OR "旅行社" OR "老年游" OR "银发游" OR "首发团" OR "直飞") when:2d',
                 "zh-CN",
             ),
             "limit": 12,
@@ -377,7 +373,6 @@ def collect_news() -> list[dict[str, str]]:
         except Exception as exc:
             log(f"[警告] {cfg['category']}采集失败：{exc}")
 
-    # 按发布时间倒序排列，确保最新资讯排在最前
     collected.sort(key=lambda x: x["发布时间"], reverse=True)
     log(f"采集完成，共获得 {len(collected)} 条高相关去重新闻。")
     return collected
@@ -503,7 +498,6 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
         "民航与行业动态",
     ]
 
-    # 1. 保存当日独立 JSON（包含时间戳存档 + 当日最新，绝不覆盖历史日期）
     run_stamp = NOW_KH.strftime("%Y-%m-%d_%H%M")
     daily_json_path = REPORTS_DIR / f"daily_{TODAY}.json"
     archive_json_path = REPORTS_DIR / f"daily_{run_stamp}.json"
@@ -522,12 +516,10 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     archive_json_path.write_text(serialized, encoding="utf-8")
     latest_path.write_text(serialized, encoding="utf-8")
 
-    # 2. 保存 Excel
     if items:
         xlsx_path = REPORTS_DIR / f"柬埔寨每日动态_{TODAY}.xlsx"
         pd.DataFrame(items).to_excel(xlsx_path, index=False)
 
-    # 3. 保存 Word
     doc = Document()
     doc.add_heading(f"柬埔寨每日动态（{TODAY}）", 0)
     doc.add_paragraph(f"生成时间：{NOW_KH.strftime('%Y-%m-%d %H:%M')}（柬埔寨时间）")
@@ -546,7 +538,6 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     docx_path = REPORTS_DIR / f"柬埔寨每日动态_{TODAY}.docx"
     doc.save(docx_path)
 
-    # 4. 生成当日独立历史归档网页（docs/archive/YYYY-MM-DD.html），确保历史推送永不被覆盖
     archive_file = ARCHIVE_DIR / f"{TODAY}.html"
     archive_page = render_report_html(
         date_str=TODAY,
@@ -558,7 +549,6 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     )
     archive_file.write_text(archive_page, encoding="utf-8")
 
-    # 扫描所有历史归档页面，生成历史日报导航栏
     archive_files = sorted(ARCHIVE_DIR.glob("*.html"), reverse=True)
     archive_links = ""
     if archive_files:
@@ -572,7 +562,6 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
             + "</div>"
         )
 
-    # 5. 更新主页 docs/index.html（展示今日最新 + 底部附带所有历史推送入口）
     index_page = render_report_html(
         date_str=TODAY,
         update_time_str=NOW_KH.strftime("%H:%M"),
@@ -635,8 +624,6 @@ def notify() -> None:
             98, 46, 105, 111,
         ]
     )
-    # 微信推送卡片直接指向当日独立存档链接（如 .../archive/2026-12-10.html），
-    # 这样以后点开昨天的微信历史卡片，看到的永远是当天的报告，不会被覆盖！
     target_url = f"{site_base}/MarketAgent/archive/{report_date}.html?v={int(NOW_KH.timestamp())}"
 
     token_res = requests.get(
