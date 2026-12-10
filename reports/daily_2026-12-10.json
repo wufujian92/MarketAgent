@@ -1,31 +1,10 @@
 {
   "date": "2026-12-10",
-  "generated_at": "2026-12-10T21:08:22.882109+07:00",
+  "generated_at": "2026-12-10T21:20:26.898849+07:00",
   "timezone": "Asia/Phnom_Penh",
-  "count": 21,
-  "analysis": "AI综述暂不可用，以下为今日采集的分类新闻动态列表。",
+  "count": 12,
+  "analysis": "AI综述暂不可用（原因：模型 gemini-4-hydrogen 返回状态码 503：{   \"error\": {     \"code\": 503,     \"message\": \"This model is currently experiencing high），以下为今日采集的分类新闻动态列表。",
   "news": [
-    {
-      "分类": "中文媒体头条",
-      "标题": "柬服装和鞋子出口 首11个月增长7.36%",
-      "来源": "柬中時報",
-      "发布时间": "2026-12-10 09:36",
-      "链接": "https://news.google.com/rss/articles/CBMiR0FVX3lxTE5ZOWN0SzR2SmFBbzhqaWZBTzZsNEw0RUtDWE40Rm1hQ2NHZVJsRkFtaHVDYTdaN3JGWnJISHdwQlJTR3dfX2JV?oc=5"
-    },
-    {
-      "分类": "中文媒体头条",
-      "标题": "柬中时报：中国提供275吨大米 助柬埔寨灾民渡过难关",
-      "来源": "www.hkcna.hk",
-      "发布时间": "2026-12-09 15:16",
-      "链接": "https://news.google.com/rss/articles/CBMib0FVX3lxTE0wbGFhYnh6UnhzNzROS055ckpETW1wWlgyY3otNDZiTElvakoyYkVpbDA2UGhhM1RfRDVaWl9yN2ZKWmp0azUxNFRMczhobDBfZzM1TTNsRGRmWmkyZ0pUS2tNTnBUd05sbkhSeVFnZw?oc=5"
-    },
-    {
-      "分类": "中文媒体头条",
-      "标题": "柬埔寨一年驱逐5.7万外国人，近2万人恐涉电诈，超过上一届政府五年任期的总和",
-      "来源": "凤凰网",
-      "发布时间": "2026-12-09 10:13",
-      "链接": "https://news.google.com/rss/articles/CBMiTEFVX3lxTFB1WHBZYzZiaXZFWkt4UEtSVzB1ZUgtUHUwVmVFdGtoWkgwbVQ3NzBOWWdxODJNcHlneGlFZkc1WHQzUnJ3V1BTM2V6cXc?oc=5"
-    },
     {
       "分类": "中文媒体头条",
       "标题": "勋爵协会代表团出席 ​​KOFI咖啡加工厂启用礼",
@@ -35,10 +14,10 @@
     },
     {
       "分类": "中文媒体头条",
-      "标题": "小林3 (1)",
-      "来源": "柬华日报",
-      "发布时间": "2026-12-10 15:00",
-      "链接": "https://news.google.com/rss/articles/CBMiekFVX3lxTE9wSUc3OGIzX3NXWEtVTmRlY0xzemZfRnZ0LWxMWXpnWU5VbjNsYjgtbEcyeEZad2JXZ3czWlBjd1A5UTR4LV91cS1RX3FiM3Y3OUFxYU1UcmZMMnJpYUxFZzdSdFFhSnBmRVZlZFk4WUpXSmJ2SGZ1cHpB?oc=5"
+      "标题": "柬服装和鞋子出口 首11个月增长7.36%",
+      "来源": "柬中時報",
+      "发布时间": "2026-12-10 09:36",
+      "链接": "https://news.google.com/rss/articles/CBMiR0FVX3lxTE5ZOWN0SzR2SmFBbzhqaWZBTzZsNEw0RUtDWE40Rm1hQ2NHZVJsRkFtaHVDYTdaN3JGWnJISHdwQlJTR3dfX2JV?oc=5"
     },
     {
       "分类": "中文媒体头条",
@@ -48,67 +27,53 @@
       "链接": "https://news.google.com/rss/articles/CBMiR0FVX3lxTE53X003OWhMWmtkVVFvR1gzMXM4ZmkzU00tUEp2UFQyQnJQRFh3dVM5cWhfWjROU2EyUy1pS2NqQ3ZOQ2dkYXV3?oc=5"
     },
     {
-      "分类": "中文媒体头条",
-      "标题": "汪文斌大使：中国愿成为柬埔寨 最可依赖战略伙伴",
-      "来源": "柬中時報",
-      "发布时间": "2026-12-09 14:20",
-      "链接": "https://news.google.com/rss/articles/CBMiR0FVX3lxTE1hNXI0a0ZKdTN1MnhKY21ZcUNPcU1yOXo4ZXpsUFRraE9IeGV4ZUJOaEZlUnllM0M1emRRVER5QnJ4OXZwbjZj?oc=5"
-    },
-    {
-      "分类": "中文媒体头条",
-      "标题": "“金龙-2026”圆满落幕 柬中持续深化拓展军事合作",
-      "来源": "柬中時報",
-      "发布时间": "2026-12-09 14:04",
-      "链接": "https://news.google.com/rss/articles/CBMiR0FVX3lxTFB0R2hrSGFJMkdaUWZjNFdCRS1qWE44c09TaUlWZzRlY2o2ZjNJaktqRE1ETWQyM2lfeEtPekRNa2x6cFNPRzBZ?oc=5"
-    },
-    {
-      "分类": "中文媒体头条",
-      "标题": "财政状况保持稳定 今年政府收入料几近达标",
-      "来源": "柬中時報",
-      "发布时间": "2026-12-09 12:39",
-      "链接": "https://news.google.com/rss/articles/CBMiR0FVX3lxTFBhZVZOTDUyM2gwaG9KWWk3VThzZmc3QWIwRGI3NWk1ZGdvaklDRGI4dHZ0SHNLN1hfSFJQemt5Nzl0UkNpYWNZ?oc=5"
-    },
-    {
       "分类": "民航与机场动态",
-      "标题": "EL AL Cargo Enables Freightos Pay for Forwarders",
-      "来源": "Briefs Finance",
-      "发布时间": "2026-12-09 18:30",
-      "链接": "https://news.google.com/rss/articles/CBMikAFBVV95cUxQUC1sWlJfUW5fQ3NabEhaZ0llam1OWk9ZRV9kQlFBSjB5WVBwOGc2VVhkZGhrTTdBTk1CRlJvNWI5ZkVVUEdkYjcwTVJSRE5oaU1GejV1aHBhY2IxdVh0UjF6MDI5ZlZmYnpJM2hJUjloQS1XYjN2LVVxZzVpWFp5S1h4OW9aUjR2LWU4cENEVUQ?oc=5"
-    },
-    {
-      "分类": "竞争航司动态",
-      "标题": "Da Nang (DAD) to Siem Reap (SAI) September 2027 Flight Schedule",
-      "来源": "FlyTeam",
-      "发布时间": "2026-12-10 10:58",
-      "链接": "https://news.google.com/rss/articles/CBMidkFVX3lxTE5FYXZRdm5pbjlRRjBOZlBveTNMQzZMZW04WURVTFJtSXN5UDgzaDRXaW0wQnA0Wms1MXV0b3h4UTRFcmRBcGtrRGE3bWNXNXdKQVZNaGhCUG9qUEgyRWxYN1NWbWpIR01sUHc5LVJrS0VpVy1pM0E?oc=5"
-    },
-    {
-      "分类": "竞争航司动态",
-      "标题": "XU-350 - Airbus A321-231 - Air Cambodia",
-      "来源": "Flightradar24",
-      "发布时间": "2026-12-10 19:09",
-      "链接": "https://news.google.com/rss/articles/CBMiX0FVX3lxTFBNMG13VmVwUF80bndkcGpNVC1Id1J0bHRKVVNRQ3JBdG5WSWF5VTlzLXJ1VklYdDVvRE5mbHZBNEV6NG5VeXg4X21ELUUzUFIzUjA3aEJWNTB5Z2xFYUxJ?oc=5"
-    },
-    {
-      "分类": "竞争航司动态",
       "标题": "Cambodia’s Air Cargo Surges 12% as Passenger Numbers Fall, As Russia Route Launches December 24",
       "来源": "Kiripost",
       "发布时间": "2026-12-10 15:35",
       "链接": "https://news.google.com/rss/articles/CBMivgFBVV95cUxNYko1UDdsNGZHbWV4VEdvbWRYdWRFeG1xS1Q5b0RXcHUyNzY5UVM2OW1hUnVDOFBLbXNFOEhJMDU5SFVQeGplT003Ri1IOG5fNk5uX0hJY1JnbGZISVRvcXhucmlvV2J3UklmYjh1S1psOWM1bmp6TGVZenU0bTZabk14Q0NoNF9rQzROQ2VBX3NadGVfUXVoMVlYRVNCYm9xRHZtVTRsbGNMQTc4czJzVGpFMkpqMm9xQlpnVE93?oc=5"
     },
     {
-      "分类": "竞争航司动态",
-      "标题": "Luang Prabang (LPQ) to Siem Reap (SAI) May 2027 Flight Schedule",
-      "来源": "FlyTeam",
-      "发布时间": "2026-12-10 15:41",
-      "链接": "https://news.google.com/rss/articles/CBMidkFVX3lxTFBiczgyWHAySzFyUTVVT0RKZEMxaC04bDVJUjJlQjI2Z1QxR1dLaEVKVmY3RFFvcmRuQzlKck94TVpiTzVPVHBZMHkydG01eUNONzd1cjNvR0lFeTF0MEZXTl9rRjRGRkhwS0MtMVZkdFViV2JjdGc?oc=5"
+      "分类": "航司、代理人与旅行社动态",
+      "标题": "Bradford Prep vs CATA - Girls Varsity Basketball 12/09/2026 | Watch Live & On Demand",
+      "来源": "NFHS Network",
+      "发布时间": "2026-12-10 06:00",
+      "链接": "https://news.google.com/rss/articles/CBMikwFBVV95cUxOWFNCUjFQcnFoQ21HMWV1M1g2VU1sUlFYaXY3ZzNVS2dJRTBZYWJmMUVCZFA0OVVGZGNJRjZfWnZsWm5QZ2s3bEJKZHlWQUpiYjUzVU1ZVHhIV3hEVHM5c0t3QnhvcDQ0T3pOOGc2X1F2WHp0aHlzTkVmbHRPQWlkdURxeDhTaTFHNnVIOU1mblZpUzA?oc=5"
     },
     {
-      "分类": "经济环境与旅游",
-      "标题": "Cambodia’s two-speed economy raises growth concerns, World Bank says",
-      "来源": "Khmer Times",
-      "发布时间": "2026-12-10 00:22",
-      "链接": "https://news.google.com/rss/articles/CBMiqgFBVV95cUxQMGV3VWJTa3gyeHJoSlpYTktheUgwVGljRG1qTXZraUkwOUsydU91V2txMlRESjBPZ2pxSUdwaFVfSHFmRjlfLWNDb0w1dzNfVm1xT3RNRDVUSHQ0WUtVakRsc3pGMEhoZXB2bjRMM3ItYUNfWjNoY0tacnppbXl1aTBKbnY5LVNneG9FUVJJcUpwYkpaN3ZGdFAzTk1CNXltMnV2LTEtY2hhUQ?oc=5"
+      "分类": "航司、代理人与旅行社动态",
+      "标题": "Who Pays for the AI Travel Agent?",
+      "来源": "Skift",
+      "发布时间": "2026-12-09 22:43",
+      "链接": "https://news.google.com/rss/articles/CBMib0FVX3lxTE1Eb2c2WXA5QTc4bW1sakoxcXZ6cEFtQUdZQkFaUWZMWWQ4M0lxNzlEVFZ2THV3YW9zUS1zRmplNlVFc1RCUFZmTmE2RFZ2YTE0OEUtNS1zWFRRVlZlTmFQRWI0RWFmTGlfVEpwbDZVSQ?oc=5"
+    },
+    {
+      "分类": "航司、代理人与旅行社动态",
+      "标题": "Beyond the Pool: Swimming NZ’s Memorable Journey with China Eastern Airlines",
+      "来源": "Swimming New Zealand",
+      "发布时间": "2026-12-10 10:13",
+      "链接": "https://news.google.com/rss/articles/CBMiqwFBVV95cUxPZUZuUWtTSjNrNEw4M3FNR1VpNWFxcFZ2Zkd5eURhUkRwSHAxdV9XcXpRVU1fdUlMQ3FJRFJiamVZOVh5QWlOYk9ZVnRaMDdkRGdFNUd1U09jbjlTMWJhYjZaTnduZzlJUlVwMWswWjBsdXFVODU5R1gzRG8yY2x2ME5wNGRsTFkwbzJ3ckhLTURoRUUwcmMwZ0RTRldOblFXbGFxajdpQzYyNk0?oc=5"
+    },
+    {
+      "分类": "航司、代理人与旅行社动态",
+      "标题": "Adjacent and Valar Ventures back Miso’s $4.8M bid to put an AI travel agent in iMessage",
+      "来源": "Tech Funding News",
+      "发布时间": "2026-12-09 22:08",
+      "链接": "https://news.google.com/rss/articles/CBMitAFBVV95cUxQRzBYS3doYkR3eDIxOWpNYktoTEdORk1ORzM5bW5LM2U2X1pYbUlaV09OUWRJTG8xUkdvZXZocFd2WjlYSnRrVHVkLWFmRDNGMVRGSmI5alh4NWRvODNjVXNwVmprZ1dqNVNtaFIyLVNmeW9jcG8zeDdvTVBoS2lLWHpVeUhud0tld1ZJbTJyQW1tT1phbGhycTR0NFQ5Y19vQTQ2VmZWWnlzV0Faa1ZFX2dIb1o?oc=5"
+    },
+    {
+      "分类": "航司、代理人与旅行社动态",
+      "标题": "Paris Insider: ’Tis the Season in the City of Light",
+      "来源": "Travel Agent Central",
+      "发布时间": "2026-12-09 23:40",
+      "链接": "https://news.google.com/rss/articles/CBMigwFBVV95cUxNVVRidGkyQVItOUVPLWlYVUctZWFiLXlTN3RjRl9JM0NEc1d2VlVNWENUT1BSMGNzdHJpT1AxUDNoYnA0NGVhdFoxNEdmUWo3VXZXcXoyUUtSbnpBUnB6MmFfcG90V01uckttZG5weWk0UmpJbko2NVpFNUx0VWt6ZEh6OA?oc=5"
+    },
+    {
+      "分类": "航司、代理人与旅行社动态",
+      "标题": "Allianz: London, Paris, Rome Lead Holiday Travel to Europe",
+      "来源": "Travel Agent Central",
+      "发布时间": "2026-12-09 21:25",
+      "链接": "https://news.google.com/rss/articles/CBMimgFBVV95cUxOZXhyVG5XNDNXeVRKdnVHczBQUmtGdndFby1YQlRrSlc1dDZ6Y2NvZ2FlY210ckpncUVab0N5Z2xZdnFsZ3hEV1M0eEIxWGp1S3lTcW9OTkE2ZTl4TGlLV1kxbkVhRk1aajRTczRDX1lmYjRrbDVzSFY0aFcwVk5hMlB0a1dxdmtIZ2FYZ1RWT0VSM2E2VU0wR2xB?oc=5"
     },
     {
       "分类": "经济环境与旅游",
@@ -119,38 +84,10 @@
     },
     {
       "分类": "经济环境与旅游",
-      "标题": "Cambodia greenlights $7.12B in investments over 11 months",
+      "标题": "Cambodia’s two-speed economy raises growth concerns, World Bank says",
       "来源": "Khmer Times",
-      "发布时间": "2026-12-10 00:24",
-      "链接": "https://news.google.com/rss/articles/CBMinAFBVV95cUxQck9kWVpJVTV3bW84clliNVJ2ZkFGbUNsSHFPNzZnWXRDYnR5QnVUdUluWWp3Rk1WWVVpVFFGTUdULU1YUy1ycjJrY3d6cm1zRlQySC1WWW5VcmlfUGxfcDNUYWlRU1YwRTJJSUhyZkEzR2pQTVBkRTkwNGxfd29zR3lkQjc1QjdtdDFmaFN3UlN5d2YwREFVd2w4WGM?oc=5"
-    },
-    {
-      "分类": "经济环境与旅游",
-      "标题": "Strong exports cushion Cambodia as 2026 growth slows to 3.5%",
-      "来源": "Khmer Times",
-      "发布时间": "2026-12-10 06:15",
-      "链接": "https://news.google.com/rss/articles/CBMioAFBVV95cUxQSlZ6V2ZCZkQ0ak9jbmYxb003dk1uZUtLeDMzMTdHdm0wTk54dWZOOHh0NG9OVENONzlBNjhMeXRDX2F3eF91TEh6d0lNQmFzeDE3WWpkZTBIeVY5Q184b2I1LWVDU3NoSFgzd1pDaUR0NDBieWMwX1BxbEw3OWZTX2k5UWdHNXZ2NE9uSmItaTV6N0Zvd3NwV1M5LVpWNTJq?oc=5"
-    },
-    {
-      "分类": "经济环境与旅游",
-      "标题": "Cambodia urged to use overseas missions to boost business",
-      "来源": "Khmer Times",
-      "发布时间": "2026-12-10 19:14",
-      "链接": "https://news.google.com/rss/articles/CBMiW0FVX3lxTFBQN1VXRW9tTlFOZkVxN0dEZ0FrUTgyOHRtYklidFMwb3pZUmdaUkxzak9QczBtRmxyQ3dBRTkweGxBNnVQWlYwdXZaMXdvYjBmaUV2Zi1tNkRhYUk?oc=5"
-    },
-    {
-      "分类": "经济环境与旅游",
-      "标题": "What’s next after 30th Anniversary of Cambodia–South Korea Relations?",
-      "来源": "Phnom Penh Post",
-      "发布时间": "2026-12-10 10:45",
-      "链接": "https://news.google.com/rss/articles/CBMipAFBVV95cUxQcXdMaG1jaG1acWNfMnB5QmJHWVVZV3pTdkU0c041RXhWcGI0dUxUbGxDcDY2eV96Y0J2bFFLYVZEaDIwdE8wSWx5MElyRnExaGRlb0dFNldhc240aEE0Z21VNF9Ua01oQjI4NjMteEVFeS1oQzFiNDc1Y05Ma3lFSXBLWmtvdjBBNnFOY3NKbjJhYmtwekJHeDVCY3RDcVdHYmdKSA?oc=5"
-    },
-    {
-      "分类": "经济环境与旅游",
-      "标题": "Cambodia, China sign exchange of letters backing Funan Techo Canal infrastructure",
-      "来源": "Khmer Times",
-      "发布时间": "2026-12-10 20:18",
-      "链接": "https://news.google.com/rss/articles/CBMivAFBVV95cUxPRnRTTjMtaUZTOF9ublo1U29QOTJBX29kd1FXOHNlc08ydzBzVUNyVURldkdBNDV5UzBvOFJlWFB4VWxRcWdxM1Z0by16ai01WDBXTGpyVEpmWE9scmhTQ1B1Nk1qWDFmTk9SYTRTU0UwNk5sZlVQUWFUU204Qlp6bElaNWFJdVh1Q0xQVTBLRUMxRC1ESjJwTmhVLTRRdHAwc2dBNGNPLXgzWmpRYm9kWGtWb3VrNGNSTU56NQ?oc=5"
+      "发布时间": "2026-12-10 00:22",
+      "链接": "https://news.google.com/rss/articles/CBMiqgFBVV95cUxQMGV3VWJTa3gyeHJoSlpYTktheUgwVGljRG1qTXZraUkwOUsydU91V2txMlRESjBPZ2pxSUdwaFVfSHFmRjlfLWNDb0w1dzNfVm1xT3RNRDVUSHQ0WUtVakRsc3pGMEhoZXB2bjRMM3ItYUNfWjNoY0tacnppbXl1aTBKbnY5LVNneG9FUVJJcUpwYkpaN3ZGdFAzTk1CNXltMnV2LTEtY2hhUQ?oc=5"
     }
   ]
 }
