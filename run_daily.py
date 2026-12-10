@@ -69,14 +69,17 @@ NOISE_KEYWORDS = [
     "imessage",
 ]
 
+# 硬性前提：标题或来源必须包含柬埔寨相关核心词，防止抓入无关国内/国际新闻
 RELEVANCE_KEYWORDS = [
     "cambodia", "phnom penh", "siem reap", "sihanoukville", "techo",
     "angkor", "ssca", "air cambodia", "cambodia airways", "sky angkor",
     "lanmei", "khmer", "pnh", "sai", "kos", "kti", "c909", "arj21",
     "柬埔寨", "金边", "暹粒", "西港", "西哈努克", "德崇", "吴哥",
     "柬航", "柬国航", "天空吴哥", "澜湄", "中柬", "柬中", "柬华", "高棉",
+    "中柬航线", "柬中航线",
 ]
 
+# 第三板块（民航与行业动态）双重校验：除柬埔寨相关外，还必须命中行业核心词
 INDUSTRY_REQUIRED_KEYWORDS = [
     "airport", "aviation", "airline", "flight", "route", "cargo", "passenger",
     "ssca", "iata", "cata", "travel agent", "travel agency", "tour operator",
@@ -88,7 +91,8 @@ INDUSTRY_REQUIRED_KEYWORDS = [
     "首航", "交付", "客机", "货运", "客运", "票务", "代理人", "机票",
     "旅行社", "旅游团", "组团", "老年游", "银发游", "出境游", "首发团",
     "采风", "免签", "落地签", "过境", "德崇", "吴哥机场", "柬国航", "柬航",
-    "东航", "南航", "厦航", "春秋航空", "国航", "海航", "深航", "川航", "直飞",
+    "东航", "南航", "厦航", "春秋航空", "春秋", "国航", "海航", "深航", "川航",
+    "直飞", "换季", "时刻", "执飞", "民航资源网", "中国民航",
 ]
 
 
@@ -109,9 +113,11 @@ def is_valid_and_relevant(title: str, source: str = "", category: str = "") -> b
         if noise in lower_text:
             return False
 
+    # 第一层硬过滤：必须与柬埔寨直接相关
     if not any(kw in lower_text for kw in RELEVANCE_KEYWORDS):
         return False
 
+    # 第二层行业过滤：民航与行业动态板块必须命中航空/旅游业务词
     if category == "民航与行业动态":
         if not any(kw in lower_text for kw in INDUSTRY_REQUIRED_KEYWORDS):
             return False
@@ -251,7 +257,7 @@ def build_feed_url(query: str, language: str = "en-US") -> str:
 def get_feed_configs() -> list[dict[str, Any]]:
     # 严格保持“中文媒体头条”、“经贸与旅游”、“民航与行业动态”三大固定板块
     return [
-        # 1. 中文媒体头条（柬埔寨本地华文媒体）
+        # ================= 1. 中文媒体头条（柬埔寨本地华文媒体） =================
         {
             "category": "中文媒体头条",
             "url": build_feed_url(
@@ -271,7 +277,8 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 8,
         },
-        # 2. 经贸与旅游（海外英文主流媒体 + 国内省市赴柬经贸文旅合作）
+
+        # ================= 2. 经贸与旅游（海外英文主流 + 国内主流央媒/省市文旅经贸） =================
         {
             "category": "经贸与旅游",
             "url": build_feed_url(
@@ -283,17 +290,30 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 12,
         },
+        # 2B: 国内主流央媒与财经媒体（新华网、中新网、人民网、澎湃、界面、一财等）定向采集
         {
             "category": "经贸与旅游",
             "url": build_feed_url(
-                '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥窟") '
-                '("文旅推介" OR "采风" OR "投资合作" OR "经贸合作" OR "代表团" OR '
-                '"双边贸易" OR "免签" OR "落地签" OR "文旅" OR "合作机会") when:2d',
+                '(site:news.cn OR site:chinanews.com.cn OR site:people.com.cn OR '
+                'site:thepaper.cn OR site:jiemian.com OR site:yicai.com) '
+                '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥" OR "中柬") when:2d',
                 "zh-CN",
             ),
             "limit": 10,
         },
-        # 3. 民航与行业动态（海外民航资讯 + 国内航司/旅行社/包机/老年游动态）
+        # 2C: 国内全网中柬经贸与省市文旅推介合作动态
+        {
+            "category": "经贸与旅游",
+            "url": build_feed_url(
+                '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥" OR "中柬") '
+                '("文旅推介" OR "采风" OR "投资合作" OR "经贸合作" OR "代表团" OR '
+                '"双边贸易" OR "免签" OR "落地签" OR "文旅" OR "合作机会") when:2d',
+                "zh-CN",
+            ),
+            "limit": 8,
+        },
+
+        # ================= 3. 民航与行业动态（海外民航 + 国内航司/垂直民航网/搜狐百家号包机） =================
         {
             "category": "民航与行业动态",
             "url": build_feed_url(
@@ -305,15 +325,28 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 12,
         },
+        # 3B: 国内民航垂直媒体 + 国内主要航司（国航/南航/东航/厦航/春秋/深航/川航）动态
         {
             "category": "民航与行业动态",
             "url": build_feed_url(
-                '("柬埔寨" OR "金边" OR "暹粒" OR "西港" OR "德崇国际机场" OR "柬国航" OR "柬埔寨航空") '
-                '("民航" OR "航空" OR "航线" OR "航班" OR "复航" OR "增班" OR "交付" OR '
-                '"C909" OR "包机" OR "旅行社" OR "老年游" OR "银发游" OR "首发团" OR "直飞") when:2d',
+                '(site:carnoc.com OR site:caacnews.com.cn OR "民航资源网" OR "中国民航网" OR '
+                '"国航" OR "南航" OR "东航" OR "厦航" OR "春秋航空" OR "深航" OR "川航") '
+                '("柬埔寨" OR "金边" OR "暹粒" OR "西港" OR "德崇" OR "吴哥" OR "中柬航线" OR "柬国航") '
+                '("航线" OR "航班" OR "复航" OR "增班" OR "直飞" OR "包机" OR "交付" OR "C909" OR "时刻" OR "换季") when:2d',
                 "zh-CN",
             ),
-            "limit": 12,
+            "limit": 10,
+        },
+        # 3C: 国内搜狐、网易、百家号及全网旅行社包机/首发团/银发游动态
+        {
+            "category": "民航与行业动态",
+            "url": build_feed_url(
+                '(site:sohu.com OR site:163.com OR site:baijiahao.baidu.com OR "旅行社" OR "包机") '
+                '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥" OR "西港") '
+                '("包机" OR "旅行社" OR "老年游" OR "银发游" OR "首发团" OR "出境游" OR "直飞") when:2d',
+                "zh-CN",
+            ),
+            "limit": 10,
         },
     ]
 
@@ -390,17 +423,18 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         for i, n in enumerate(items, 1)
     )
     prompt = f"""
-你是中国航空公司驻柬埔寨市场分析人员。请根据以下新闻，撰写市场动态综述。
+你是中国航空公司驻柬埔寨市场分析人员。请根据以下新闻，撰写简练精干的市场动态综述。
 报告日期：{TODAY}（柬埔寨时间）。
-严格格式要求：
+严格格式与篇幅要求：
 1. 不要输出“报告日期”“报告人”“柬埔寨航空与市场动态日报”等标题落款，直接从正文第一部分开始。
-2. 严禁使用任何 Markdown 符号（严禁出现 ###、**、*、- 等符号），可使用【】标注要点标题（如【贸易数据】【航线动态】【分析判断】）。
+2. 严禁使用任何 Markdown 符号（严禁出现 ###、**、*、- 等符号），每部分严格提炼 2 个核心要点，用【】标注要点标题（如【中柬经贸】【航线动态】【包机与旅游】【市场影响】）。
 3. 分为四个部分，小标题直接写：
 一、柬埔寨宏观经济与政策
 二、柬埔寨民航与机场
 三、行业动态（航司、代理人与旅行社）
 四、对金边航线市场的影响
-4. 只依据所给新闻，不得编造事实、数据、航班或政策；信息不足时注明“需进一步核实”。中文输出，约450—750字。
+4. 过滤纯内政、普通农业等与航空经贸无关的杂讯；第四部分直接给出对金边航线客运/货运的业务影响判断，不重复前文数据。
+5. 只依据所给新闻，不得编造事实、数据、航班或政策；信息不足时注明“需进一步核实”。中文输出，严格控制在 450—550 字之间。
 
 新闻列表：
 {news_text}
