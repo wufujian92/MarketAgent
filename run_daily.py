@@ -23,10 +23,9 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-import feedparser
-import pandas as pd
+
 import requests
-from docx import Document
+
 
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
@@ -198,7 +197,9 @@ def get_feed_configs() -> list[dict[str, Any]]:
     ]
 
 
+
 def collect_news() -> list[dict[str, str]]:
+  import feedparser
     log(f"开始采集柬埔寨及区域市场动态：{TODAY}")
     headers = {"User-Agent": "Mozilla/5.0 MarketAgent/1.0"}
     collected: list[dict[str, str]] = []
@@ -285,6 +286,8 @@ def make_analysis(items: list[dict[str, str]]) -> str:
 
 
 def save_reports(items: list[dict[str, str]], analysis: str) -> None:
+  import pandas as pd
+  from docx import Document
     json_path = REPORTS_DIR / f"daily_{TODAY}.json"
     latest_path = REPORTS_DIR / "latest.json"
     payload = {
