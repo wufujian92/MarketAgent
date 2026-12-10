@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -40,17 +41,41 @@ WX_OPENID = os.getenv("WX_OPENID", "").strip()
 WX_TEMPLATE_ID = os.getenv("WX_TEMPLATE_ID", "").strip()
 
 GNEWS_BASE = "https://news.google.com/rss/search?q="
+
+# 优先使用高可用稳定模型，并对 503 临时拥堵自动重试
 GEMINI_MODELS = [
     "gemini-2.5-flash",
-    "gemini-2.0-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3-flash-preview",
     "gemini-4-hydrogen",
 ]
 
-# 过滤图片附件、无效乱码或纯数字测试标题
+# 过滤图片附件、无关体育赛事、纯英文无关地区新闻等噪音
 INVALID_TITLE_PATTERNS = [
-    r"^[a-zA-Z0-9_\-\.\(\)\s]+$",  # 纯英文数字符号无语义短词（如 IMG_001）
-    r"^[\u4e00-\u9fff]{1,3}\d+\s*(\(\d+\))?$",  # 如 小林3 (1)
+    r"^[a-zA-Z0-9_\-\.\(\)\s]+$",
+    r"^[\u4e00-\u9fff]{1,3}\d+\s*(\(\d+\))?$",
     r"^(图片|附件|未命名|测试|无标题|image|photo|attachment)",
+]
+
+NOISE_KEYWORDS = [
+    "varsity basketball",
+    "high school",
+    "nfhs network",
+    "swimming nz",
+    "new zealand",
+    "paris insider",
+    "holiday travel to europe",
+    "london, paris, rome",
+    "imessage",
+]
+
+# 新闻必须包含至少一个柬埔寨/中柬航线核心关联词，彻底杜绝美国高中篮球、欧洲旅游等无关噪音
+RELEVANCE_KEYWORDS = [
+    "cambodia", "phnom penh", "siem reap", "sihanoukville", "techo",
+    "angkor", "ssca", "air cambodia", "cambodia airways", "sky angkor",
+    "lanmei", "khmer", "pnh", "sai", "kos", "kti",
+    "柬埔寨", "金边", "暹粒", "西港", "西哈努克", "德崇", "吴哥",
+    "柬航", "柬国航", "天空吴哥", "澜湄", "中柬", "柬中", "柬华",
 ]
 
 
@@ -58,14 +83,20 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
-def is_valid_title(title: str) -> bool:
+def is_valid_and_relevant(title: str, source: str = "") -> bool:
     clean = title.strip()
     if len(clean) < 6:
         return False
     for pattern in INVALID_TITLE_PATTERNS:
         if re.match(pattern, clean, re.IGNORECASE):
             return False
-    return True
+
+    lower_text = f"{clean} {source}".lower()
+    for noise in NOISE_KEYWORDS:
+        if noise in lower_text:
+            return False
+
+    return any(kw in lower_text for kw in RELEVANCE_KEYWORDS)
 
 
 def entry_datetime(entry: Any) -> datetime | None:
@@ -115,30 +146,38 @@ def gemini_generate(prompt: str, timeout: int = 45) -> str:
             f"https://generativelanguage.googleapis.com/v1beta/"
             f"models/{model}:generateContent"
         )
-        try:
-            response = requests.post(
-                url,
-                headers={
-                    "x-goog-api-key": GEMINI_KEY,
-                    "Content-Type": "application/json",
-                },
-                json={"contents": [{"parts": [{"text": prompt}]}]},
-                timeout=timeout,
-            )
-            if response.status_code == 200:
-                payload = response.json()
-                candidates = payload.get("candidates") or []
-                if candidates:
-                    parts = candidates[0].get("content", {}).get("parts", [])
-                    text = "\n".join(p.get("text", "") for p in parts).strip()
-                    if text:
-                        log(f"Gemini 调用成功（使用模型：{model}）")
-                        return text
-            else:
-                err_detail = response.text[:200].replace("\n", " ")
-                last_err = f"模型 {model} 返回状态码 {response.status_code}：{err_detail}"
-        except Exception as exc:
-            last_err = f"模型 {model} 请求异常：{exc}"
+        # 对每个模型最多尝试 2 次（应对 503 临时拥堵）
+        for attempt in range(2):
+            try:
+                response = requests.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": GEMINI_KEY,
+                        "Content-Type": "application/json",
+                    },
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    timeout=timeout,
+                )
+                if response.status_code == 200:
+                    payload = response.json()
+                    candidates = payload.get("candidates") or []
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        text = "\n".join(p.get("text", "") for p in parts).strip()
+                        if text:
+                            log(f"Gemini 调用成功（使用模型：{model}）")
+                            return text
+                elif response.status_code == 503 and attempt == 0:
+                    log(f"[提示] 模型 {model} 临时拥堵(503)，等待4秒后重试...")
+                    time.sleep(4)
+                    continue
+                else:
+                    err_detail = response.text[:160].replace("\n", " ")
+                    last_err = f"模型 {model} 返回状态码 {response.status_code}：{err_detail}"
+                    break
+            except Exception as exc:
+                last_err = f"模型 {model} 请求异常：{exc}"
+                break
 
     raise RuntimeError(last_err or "所有 Gemini 备选模型均调用失败")
 
@@ -184,9 +223,9 @@ def build_feed_url(query: str, language: str = "en-US") -> str:
 def get_feed_configs() -> list[dict[str, Any]]:
     return [
         {
-            "category": "中文媒体头条",
+            "category": "柬华中文媒体头条",
             "url": build_feed_url(
-                '("柬华日报" OR "柬中时报" OR "柬中時報" OR "柬埔寨通") '
+                '("柬华日报" OR "柬中时报" OR "柬中時報" OR "柬埔寨通" OR "高棉日报") '
                 '(Cambodia OR 柬埔寨) when:1d',
                 "zh-CN",
             ),
@@ -195,11 +234,11 @@ def get_feed_configs() -> list[dict[str, Any]]:
         {
             "category": "民航与机场动态",
             "url": build_feed_url(
-                '(Cambodia OR "Phnom Penh" OR "Siem Reap" OR Sihanoukville OR '
-                '"Techo International Airport" OR "Siem Reap Angkor" OR '
+                '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "Sihanoukville" OR '
+                '"Techo International Airport" OR "Siem Reap Angkor" OR "SSCA" OR '
                 '柬埔寨 OR 金边 OR 暹粒 OR 西港 OR 德崇国际机场) '
-                '(airport OR aviation OR flight OR airline OR SSCA OR IATA OR '
-                '民航 OR 机场 OR 航线 OR 航班 OR 复航 OR 增班 OR 客运 OR 货运) when:1d'
+                '(airport OR aviation OR flight OR airline OR route OR cargo OR '
+                'passenger OR IATA OR 民航 OR 机场 OR 航线 OR 航班 OR 复航 OR 增班 OR 客运 OR 货运) when:1d'
             ),
             "limit": 12,
         },
@@ -208,15 +247,25 @@ def get_feed_configs() -> list[dict[str, Any]]:
             "url": build_feed_url(
                 '("Air Cambodia" OR "Cambodia Angkor Air" OR "Cambodia Airways" OR '
                 '"Sky Angkor" OR "Lanmei Airlines" OR "China Eastern" OR "China Southern" '
-                'OR XiamenAir OR "Spring Airlines" OR CATA OR "travel agent" OR '
-                '"travel agency" OR "tour operator" OR ticketing OR GDS OR Amadeus OR '
-                'Sabre OR TravelSky OR 柬埔寨航空 OR 柬埔寨国家航空 OR 旅行社 OR 票务代理) '
-                '(Cambodia OR "Phnom Penh" OR "Siem Reap" OR 柬埔寨 OR 金边) when:1d'
+                'OR "XiamenAir" OR "Spring Airlines" OR "CATA" OR "travel agent" OR '
+                '"travel agency" OR "tour operator" OR "charter flight" OR '
+                '柬埔寨航空 OR 柬埔寨国家航空 OR 东航 OR 南航 OR 厦航 OR 春秋航空 OR 旅行社 OR 包机) '
+                '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "Sihanoukville" OR 柬埔寨 OR 金边 OR 暹粒) when:1d'
             ),
             "limit": 12,
         },
         {
-            "category": "经济环境与旅游",
+            "category": "国内涉柬旅游与中柬动态",
+            "url": build_feed_url(
+                '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥窟") '
+                '("旅行社" OR "旅游团" OR "老年游" OR "银发游" OR "组团" OR "出境游" OR '
+                '"包机" OR "直飞" OR "免签" OR "落地签" OR "游客" OR "文旅" OR "航班") when:1d',
+                "zh-CN",
+            ),
+            "limit": 10,
+        },
+        {
+            "category": "经济环境与政策",
             "url": build_feed_url(
                 '(Cambodia tourism OR Cambodia economy OR "Ministry of Tourism" '
                 'OR "Ministry of Commerce" OR "Ministry of Economy and Finance" '
@@ -255,8 +304,11 @@ def collect_news() -> list[dict[str, str]]:
                     continue
                 clean_title = raw_title.rsplit(" - ", 1)[0].strip()
 
-                if not is_valid_title(clean_title):
-                    log(f"  [过滤无效标题] {clean_title}")
+                source = getattr(entry, "source", None)
+                source_name = getattr(source, "title", "") if source else ""
+
+                if not is_valid_and_relevant(clean_title, source_name):
+                    log(f"  [过滤无效或无关新闻] {clean_title}")
                     continue
 
                 dedupe_key = re.sub(r"\W+", "", clean_title.lower())
@@ -264,8 +316,6 @@ def collect_news() -> list[dict[str, str]]:
                     continue
                 seen.add(dedupe_key)
 
-                source = getattr(entry, "source", None)
-                source_name = getattr(source, "title", "") if source else ""
                 published = entry_datetime(entry)
                 link = str(getattr(entry, "link", "")).strip()
                 collected.append(
@@ -285,7 +335,7 @@ def collect_news() -> list[dict[str, str]]:
         except Exception as exc:
             log(f"[警告] {cfg['category']}采集失败：{exc}")
 
-    log(f"采集完成，共获得 {len(collected)} 条24小时内去重新闻。")
+    log(f"采集完成，共获得 {len(collected)} 条24小时内高相关去重新闻。")
     return collected
 
 
@@ -306,9 +356,9 @@ def make_analysis(items: list[dict[str, str]]) -> str:
 要求：
 1. 只依据所给新闻，不得编造事实、数据、航班或政策。
 2. 中文输出，约400—700字。
-3. 分为“柬埔寨宏观经济与旅游”“柬埔寨民航与机场”“航司、代理人与旅行社动态”“对金边航线市场的影响”四部分。
+3. 分为“柬埔寨宏观经济与政策”“柬埔寨民航与机场”“航司、代理人与国内赴柬旅游动态”“对金边航线市场的影响”四部分。
 4. 对新闻事实与分析判断明确区分；信息不足时注明“需进一步核实”。
-5. 重点关注金边（PNH/KTI）、暹粒（SAI）、西哈努克港（KOS）机场，以及中柬航线、旅游、客货运及渠道代理动态。
+5. 重点关注金边（PNH/KTI）、暹粒（SAI）、西哈努克港（KOS）机场，以及中柬航线、组团游（含老年游/包机）、客货运及渠道代理动态。
 新闻列表：
 {news_text}
 """
@@ -320,7 +370,7 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         if GEMINI_KEY:
             safe_err = safe_err.replace(GEMINI_KEY, "***")
         log(f"[警告] Gemini分析失败：{safe_err}")
-        return f"AI综述暂不可用（原因：{safe_err[:120]}），以下为今日采集的分类新闻动态列表。"
+        return f"AI综述暂不可用（原因：{safe_err[:140]}），以下为今日采集的分类新闻动态列表。"
 
 
 def save_reports(items: list[dict[str, str]], analysis: str) -> None:
@@ -328,10 +378,11 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     from docx import Document
 
     categories = [
-        "中文媒体头条",
+        "柬华中文媒体头条",
         "民航与机场动态",
         "航司、代理人与旅行社动态",
-        "经济环境与旅游",
+        "国内涉柬旅游与中柬动态",
+        "经济环境与政策",
     ]
 
     json_path = REPORTS_DIR / f"daily_{TODAY}.json"
