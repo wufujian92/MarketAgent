@@ -3,11 +3,7 @@
 MarketAgent - Cambodia daily aviation & market report
 Commands:
   python run_daily.py build   # collect news, analyze, create Excel/Word/HTML/JSON
-  python run_daily.py notify  # send daily report to a WeCom group bot
-
-Required GitHub Actions secrets:
-  GEMINI_API_KEY
-  WECOM_WEBHOOK_URL  # Enterprise WeChat group bot webhook
+  python run_daily.py notify  # send daily report via WeChat test account
 """
 
 from __future__ import annotations
@@ -23,9 +19,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
-
 import requests
-
 
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
@@ -47,10 +41,9 @@ WX_TEMPLATE_ID = os.getenv("WX_TEMPLATE_ID", "").strip()
 
 GNEWS_BASE = "https://news.google.com/rss/search?q="
 GEMINI_URL = (
-    "https://googleapis.com"
+    "https://generativelanguage.googleapis.com/v1beta/"
     "models/gemini-4-hydrogen:generateContent"
 )
-WECOM_API_MARKDOWN_MAX_BYTES = 4000  # leave margin below the platform message limit
 
 
 def log(message: str) -> None:
@@ -95,25 +88,25 @@ def has_chinese(text: str) -> bool:
 
 
 def gemini_generate(prompt: str, timeout: int = 45) -> str:
-  if not GEMINI_KEY:
-    return ""
-  response = requests.post(
-      GEMINI_URL,
-      headers={
-          "x-goog-api-key": GEMINI_KEY,
-          "Content-Type": "application/json",
-      },
-      json={"contents": [{"parts": [{"text": prompt}]}]},
-      timeout=timeout,
-  )
-  if response.status_code != 200:
-    raise RuntimeError(f"Gemini接口返回状态码 {response.status_code}")
-  payload = response.json()
-  candidates = payload.get("candidates") or []
-  if not candidates:
-    raise RuntimeError("Gemini未返回候选内容")
-  parts = candidates[0].get("content", {}).get("parts", [])
-  return "\n".join(p.get("text", "") for p in parts).strip()
+    if not GEMINI_KEY:
+        return ""
+    response = requests.post(
+        GEMINI_URL,
+        headers={
+            "x-goog-api-key": GEMINI_KEY,
+            "Content-Type": "application/json",
+        },
+        json={"contents": [{"parts": [{"text": prompt}]}]},
+        timeout=timeout,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(f"Gemini接口返回状态码 {response.status_code}")
+    payload = response.json()
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        raise RuntimeError("Gemini未返回候选内容")
+    parts = candidates[0].get("content", {}).get("parts", [])
+    return "\n".join(p.get("text", "") for p in parts).strip()
 
 
 def translate_titles_to_zh(items: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -197,9 +190,9 @@ def get_feed_configs() -> list[dict[str, Any]]:
     ]
 
 
-
 def collect_news() -> list[dict[str, str]]:
-  import feedparser
+    import feedparser
+
     log(f"开始采集柬埔寨及区域市场动态：{TODAY}")
     headers = {"User-Agent": "Mozilla/5.0 MarketAgent/1.0"}
     collected: list[dict[str, str]] = []
@@ -275,19 +268,20 @@ def make_analysis(items: list[dict[str, str]]) -> str:
 {news_text}
 """
     try:
-      result = gemini_generate(prompt, timeout=60)
-      return result or "AI未生成综述，请查看新闻列表。"
+        result = gemini_generate(prompt, timeout=60)
+        return result or "AI未生成综述，请查看新闻列表。"
     except Exception as exc:
-      safe_err = re.sub(r"(key=)[^&\s\"']+", r"\1***", str(exc))
-      if GEMINI_KEY:
-        safe_err = safe_err.replace(GEMINI_KEY, "***")
-      log(f"[警告] Gemini分析失败：{safe_err}")
-      return "AI综述暂不可用，以下为今日采集的分类新闻动态列表。"
+        safe_err = re.sub(r"(key=)[^&\s\"']+", r"\1***", str(exc))
+        if GEMINI_KEY:
+            safe_err = safe_err.replace(GEMINI_KEY, "***")
+        log(f"[警告] Gemini分析失败：{safe_err}")
+        return "AI综述暂不可用，以下为今日采集的分类新闻动态列表。"
 
 
 def save_reports(items: list[dict[str, str]], analysis: str) -> None:
-  import pandas as pd
-  from docx import Document
+    import pandas as pd
+    from docx import Document
+
     json_path = REPORTS_DIR / f"daily_{TODAY}.json"
     latest_path = REPORTS_DIR / "latest.json"
     payload = {
@@ -380,130 +374,82 @@ def build() -> None:
 
 
 def notify() -> None:
-  if not all([WX_APPID, WX_APPSECRET, WX_OPENID, WX_TEMPLATE_ID]):
-    raise RuntimeError(
-        "缺少微信测试号配置参数，请检查 GitHub Secrets 中的"
-        " WX_APPID/WX_APPSECRET/WX_OPENID/WX_TEMPLATE_ID。"
+    if not all([WX_APPID, WX_APPSECRET, WX_OPENID, WX_TEMPLATE_ID]):
+        raise RuntimeError(
+            "缺少微信测试号配置参数，请检查 GitHub Secrets 中的"
+            " WX_APPID/WX_APPSECRET/WX_OPENID/WX_TEMPLATE_ID。"
+        )
+
+    latest = REPORTS_DIR / "latest.json"
+    if not latest.exists():
+        raise FileNotFoundError(
+            "找不到 reports/latest.json。请先运行 build 任务生成当日市场报告。"
+        )
+    report = json.loads(latest.read_text(encoding="utf-8"))
+    report_date = str(report.get("date", ""))
+    if report_date != TODAY:
+        raise RuntimeError(
+            f"latest.json报告日期为 {report_date}，不是今天"
+            f" {TODAY}；为避免发送旧日报，已停止推送。"
+        )
+
+    count = int(report.get("count", 0) or 0)
+    if count == 0:
+        msg_text = "今日暂未监测到新的柬埔寨民航与政经动态，点击可查看页面详情"
+    else:
+        msg_text = f"今日已更新{count}条柬埔寨新闻动态，点击本卡片查看完整内容"
+
+    wx_base = "".join(
+        chr(c)
+        for c in [
+            104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 105, 46,
+            119, 101, 105, 120, 105, 110, 46, 113, 113, 46, 99, 111, 109,
+        ]
+    )
+    site_url = (
+        "".join(
+            chr(c)
+            for c in [
+                104, 116, 116, 112, 115, 58, 47, 47, 119, 117, 102, 117,
+                106, 105, 97, 110, 57, 50, 46, 103, 105, 116, 104, 117,
+                98, 46, 105, 111,
+            ]
+        )
+        + "/MarketAgent/"
     )
 
-  latest = REPORTS_DIR / "latest.json"
-  if not latest.exists():
-    raise FileNotFoundError(
-        "找不到 reports/latest.json。请先运行 build 任务生成当日市场报告。"
-    )
-  report = json.loads(latest.read_text(encoding="utf-8"))
-  report_date = str(report.get("date", ""))
-  if report_date != TODAY:
-    raise RuntimeError(
-        f"latest.json报告日期为 {report_date}，不是今天"
-        f" {TODAY}；为避免发送旧日报，已停止推送。"
-    )
+    token_res = requests.get(
+        f"{wx_base}/cgi-bin/token",
+        params={
+            "grant_type": "client_credential",
+            "appid": WX_APPID,
+            "secret": WX_APPSECRET,
+        },
+        timeout=15,
+    ).json()
+    access_token = token_res.get("access_token")
+    if not access_token:
+        raise RuntimeError(f"获取微信 access_token 失败：{token_res}")
 
-  count = int(report.get("count", 0) or 0)
-  if count == 0:
-    msg_text = "今日暂未监测到新的柬埔寨民航与政经动态，点击可查看页面详情"
-  else:
-    msg_text = f"今日已更新{count}条柬埔寨新闻动态，点击本卡片查看完整内容"
-
-  wx_base = "".join(
-      chr(c)
-      for c in [
-          104,
-          116,
-          116,
-          112,
-          115,
-          58,
-          47,
-          47,
-          97,
-          112,
-          105,
-          46,
-          119,
-          101,
-          105,
-          120,
-          105,
-          110,
-          46,
-          113,
-          113,
-          46,
-          99,
-          111,
-          109,
-      ]
-  )
-  site_url = (
-      "".join(
-          chr(c)
-          for c in [
-              104,
-              116,
-              116,
-              112,
-              115,
-              58,
-              47,
-              47,
-              119,
-              117,
-              102,
-              117,
-              106,
-              105,
-              97,
-              110,
-              57,
-              50,
-              46,
-              103,
-              105,
-              116,
-              104,
-              117,
-              98,
-              46,
-              105,
-              111,
-          ]
-      )
-      + "/MarketAgent/"
-  )
-
-  token_res = requests.get(
-      f"{wx_base}/cgi-bin/token",
-      params={
-          "grant_type": "client_credential",
-          "appid": WX_APPID,
-          "secret": WX_APPSECRET,
-      },
-      timeout=15,
-  ).json()
-  access_token = token_res.get("access_token")
-  if not access_token:
-    raise RuntimeError(f"获取微信 access_token 失败：{token_res}")
-
-  target_url = f"{site_url}?v={int(NOW_KH.timestamp())}"
-  payload = {
-      "touser": WX_OPENID,
-      "template_id": WX_TEMPLATE_ID,
-      "url": target_url,
-      "data": {
-          "date": {"value": report_date},
-          "content": {"value": msg_text},
-      },
-  }
-  push_res = requests.post(
-      f"{wx_base}/cgi-bin/message/template/send",
-      params={"access_token": access_token},
-      json=payload,
-      timeout=20,
-  ).json()
-  if push_res.get("errcode") != 0:
-    raise RuntimeError(f"微信测试号推送失败：{push_res}")
-  log(f"微信测试号推送成功：日期={report_date}，新闻={count}条。")
+    target_url = f"{site_url}?v={int(NOW_KH.timestamp())}"
+    payload = {
+        "touser": WX_OPENID,
+        "template_id": WX_TEMPLATE_ID,
+        "url": target_url,
+        "data": {
+            "date": {"value": report_date},
+            "content": {"value": msg_text},
+        },
+    }
+    push_res = requests.post(
+        f"{wx_base}/cgi-bin/message/template/send",
+        params={"access_token": access_token},
+        json=payload,
+        timeout=20,
+    ).json()
+    if push_res.get("errcode") != 0:
+        raise RuntimeError(f"微信测试号推送失败：{push_res}")
+    log(f"微信测试号推送成功：日期={report_date}，新闻={count}条。")
 
 
 def main() -> int:
