@@ -47,8 +47,8 @@ WX_TEMPLATE_ID = os.getenv("WX_TEMPLATE_ID", "").strip()
 
 GNEWS_BASE = "https://news.google.com/rss/search?q="
 GEMINI_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/"
-    "models/gemini-2.5-flash:generateContent"
+    "https://googleapis.com"
+    "models/gemini-4-hydrogen:generateContent"
 )
 WECOM_API_MARKDOWN_MAX_BYTES = 4000  # leave margin below the platform message limit
 
