@@ -2,18 +2,26 @@ name: 今日市场动态
 
 on:
   schedule:
+    # UTC 02:00 = 柬埔寨时间 (UTC+7) 09:00
     - cron: '0 2 * * *'
+  # 支持在 GitHub Actions 页面随时手动触发测试
   workflow_dispatch:
 
-# 必须增加 pages 和 id-token 权限
+# 增加 pages 和 id-token 权限
 permissions:
   contents: write
   pages: write
   id-token: write
 
+# 防止手动触发和定时任务同时跑导致 Pages 部署冲突
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
 jobs:
   build-and-notify:
     runs-on: ubuntu-latest
+    # 必须声明 environment，deploy-pages 需要它
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -39,25 +47,28 @@ jobs:
       - name: Step 2 - Commit and push archive reports
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@https://github.com"
+          # 修复了原代码里的邮箱格式错误
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add reports/ docs/
           git diff --staged --quiet || git commit -m "chore: update daily market report"
           git push
 
-      # 直接上传 docs/ 目录并发布到 GitHub Pages
+      # 初始化 Pages 配置
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
+      # 将 docs 目录打包为静态产物
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: 'docs/'
 
+      # 同步部署到 GitHub Pages，此步执行成功 = 网页已彻底更新
       - name: Step 2.5 - Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
 
-      # 只有上面一步部署彻底成功，才会执行这里
+      # 只有上面一步部署彻底成功，才会执行发微信
       - name: Step 3 - Send WeChat card after deployment
         env:
           WX_APPID: ${{ secrets.WX_APPID }}
