@@ -598,7 +598,7 @@ footer{{margin-top:36px;color:#888;font-size:12px}}
     </div>
     <div style="margin-top: 4px;">本页面由 MarketAgent 自动生成。新闻内容以原始来源为准，分析仅供内部市场研判参考。</div>
 </footer>
-<script async src="https://ibruce.info"></script>
+<script defer src="https://events.vercount.one/js"></script>
 </body>
 </html>"""
 
