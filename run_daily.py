@@ -703,12 +703,12 @@ def build() -> None:
     save_reports(news, analysis)
     log("BUILD_SUCCESS")
 
-
 def notify() -> None:
-    if not all([WX_APPID, WX_APPSECRET, WX_OPENID, WX_TEMPLATE_ID]):
+    # 1. 去掉了对 WX_OPENID 的强制检查
+    if not all([WX_APPID, WX_APPSECRET, WX_TEMPLATE_ID]):
         raise RuntimeError(
             "缺少微信测试号配置参数，请检查 GitHub Secrets 中的"
-            " WX_APPID/WX_APPSECRET/WX_OPENID/WX_TEMPLATE_ID。"
+            " WX_APPID/WX_APPSECRET/WX_TEMPLATE_ID。"
         )
 
     latest = REPORTS_DIR / "latest.json"
@@ -760,24 +760,54 @@ def notify() -> None:
     if not access_token:
         raise RuntimeError(f"获取微信 access_token 失败：{token_res}")
 
-    payload = {
-        "touser": WX_OPENID,
-        "template_id": WX_TEMPLATE_ID,
-        "url": target_url,
-        "data": {
-            "date": {"value": report_date},
-            "content": {"value": msg_text},
-        },
-    }
-    push_res = requests.post(
-        f"{wx_base}/cgi-bin/message/template/send",
+    # 2. 自动获取所有已关注用户的 OpenID 列表
+    users_res = requests.get(
+        f"{wx_base}/cgi-bin/user/get",
         params={"access_token": access_token},
-        json=payload,
-        timeout=20,
+        timeout=15,
     ).json()
-    if push_res.get("errcode") != 0:
-        raise RuntimeError(f"微信测试号推送失败：{push_res}")
-    log(f"微信测试号推送成功：日期={report_date}，新闻={count}条，独立链接={target_url}")
+    if "errcode" in users_res and users_res["errcode"] != 0:
+        raise RuntimeError(f"获取关注用户列表失败：{users_res}")
+
+    openids = users_res.get("data", {}).get("openid", [])
+    if not openids:
+        log("当前没有任何用户关注测试号，跳过推送。")
+        return
+
+    log(f"检测到 {len(openids)} 位关注用户，开始逐一发送卡片...")
+
+    # 3. 遍历所有关注用户发送模板消息
+    success_count = 0
+    for openid in openids:
+        payload = {
+            "touser": openid,
+            "template_id": WX_TEMPLATE_ID,
+            "url": target_url,
+            "data": {
+                "date": {"value": report_date},
+                "content": {"value": msg_text},
+            },
+        }
+        try:
+            push_res = requests.post(
+                f"{wx_base}/cgi-bin/message/template/send",
+                params={"access_token": access_token},
+                json=payload,
+                timeout=20,
+            ).json()
+            if push_res.get("errcode") == 0:
+                success_count += 1
+                log(f"  [成功] 已推送给：{openid}")
+            else:
+                log(f"  [失败] 推送给 {openid} 异常：{push_res}")
+        except Exception as e:
+            log(f"  [异常] 推送给 {openid} 请求出错：{e}")
+        time.sleep(0.2)
+
+    if success_count == 0:
+        raise RuntimeError("所有关注用户均推送失败，请检查上述日志。")
+    log(f"微信测试号批量推送完成：成功 {success_count}/{len(openids)} 人，日期={report_date}，独立链接={target_url}")
+        
 
 
 def main() -> int:
