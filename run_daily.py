@@ -401,7 +401,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
-        # 3D: 机票代理人（IATA/CATA风险）及国内搜狐/网易/百家号旅行社包机动态
+                # 3D: 机票代理人（IATA/CATA风险）及国内搜狐/网易/百家号旅行社包机动态
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -412,7 +412,31 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
+        # ================= 👇 新增以下两段：曲线采集 Facebook 公开动态及本地商业媒体 👇 =================
+        # 3E: Facebook 英文公开专页（CATA旅行社协会、本地航司、包机、票务代理、IATA）
+        {
+            "category": "民航行业动态",
+            "url": build_feed_url(
+                'site:facebook.com ("Cambodia" OR "Phnom Penh" OR "Siem Reap") '
+                '("CATA" OR "travel agency" OR "travel agent" OR "charter flight" OR '
+                '"Air Cambodia" OR "Cambodia Airways" OR "Sky Angkor" OR "Lanmei" OR '
+                '"IATA" OR "BSP" OR "ticketing" OR "tour operator") when:3d'
+            ),
+            "limit": 10,
+        },
+        # 3F: Facebook 中文公开专页及本地商业媒体（柬埔寨旅行社、机票代理、包机、地接社）
+        {
+            "category": "民航行业动态",
+            "url": build_feed_url(
+                '(site:facebook.com OR site:cambodiainvestmentreview.com OR site:b2b-cambodia.com) '
+                '("柬埔寨" OR "金边" OR "暹粒" OR "西港") '
+                '("旅行社" OR "地接" OR "包机" OR "机票代理" OR "票务" OR "航线" OR "CATA" OR "旅游业") when:3d',
+                "zh-CN",
+            ),
+            "limit": 10,
+        },
     ]
+
 
 
 def collect_news() -> list[dict[str, str]]:
