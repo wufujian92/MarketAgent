@@ -589,7 +589,16 @@ footer{{margin-top:36px;color:#888;font-size:12px}}
 <div class="summary"><strong>今日核心动态综述</strong><br><br>{analysis_html}</div>
 {''.join(html_items) if html_items else '<p>暂未监测到符合条件的新增新闻。</p>'}
 {archive_links_html}
-<footer>本页面由 MarketAgent 自动生成。新闻内容以原始来源为准，分析仅供内部市场研判参考。</footer>
+<footer>
+    <div>报告日期：{date_str}｜生成时间：{update_time_str}（柬埔寨时间）</div>
+    <div style="margin-top: 4px;">
+        <span id="busuanzi_container_page_pv">本文阅读量：<span id="busuanzi_value_page_pv">-</span> 次</span>
+        ｜
+        <span id="busuanzi_container_site_uv">总访客数：<span id="busuanzi_value_site_uv">-</span> 人</span>
+    </div>
+    <div style="margin-top: 4px;">本页面由 MarketAgent 自动生成。新闻内容以原始来源为准，分析仅供内部市场研判参考。</div>
+</footer>
+<script async src="https://ibruce.info"></script>
 </body>
 </html>"""
 
