@@ -4,6 +4,7 @@ MarketAgent - Cambodia daily aviation & market report
 Commands:
   python run_daily.py build   # collect news, analyze, create Excel/Word/HTML/JSON
   python run_daily.py notify  # send daily report via WeChat test account
+  python run_daily.py all     # build and immediately notify
 """
 
 from __future__ import annotations
@@ -55,6 +56,17 @@ INVALID_TITLE_PATTERNS = [
     r"^[a-zA-Z0-9_\-\.\(\)\s]+$",
     r"^[\u4e00-\u9fff]{1,3}\d+\s*(\(\d+\))?$",
     r"^(图片|附件|未命名|测试|无标题|image|photo|attachment)",
+    r"^暹粒吴哥机场$",
+    r"^金边国际机场$",
+    r"^德崇国际机场$",
+]
+
+# 屏蔽民航资源网/百科等静态资料页（如机场介绍页而非新闻稿）
+BLOCKED_URL_PATTERNS = [
+    r"carnoc\.com/airport/",
+    r"carnoc\.com/airline/",
+    r"baike\.baidu\.com",
+    r"wikipedia\.org",
 ]
 
 NOISE_KEYWORDS = [
@@ -69,30 +81,43 @@ NOISE_KEYWORDS = [
     "imessage",
 ]
 
-# 硬性前提：标题或来源必须包含柬埔寨相关核心词，防止抓入无关国内/国际新闻
+# 硬性前提：标题或来源必须包含柬埔寨相关核心词
 RELEVANCE_KEYWORDS = [
     "cambodia", "phnom penh", "siem reap", "sihanoukville", "techo",
     "angkor", "ssca", "air cambodia", "cambodia airways", "sky angkor",
-    "lanmei", "khmer", "pnh", "sai", "kos", "kti", "c909", "arj21",
+    "lanmei", "khmer", "pnh", "sai", "kos", "kti", "c909", "c919","arj21",
     "柬埔寨", "金边", "暹粒", "西港", "西哈努克", "德崇", "吴哥",
     "柬航", "柬国航", "天空吴哥", "澜湄", "中柬", "柬中", "柬华", "高棉",
     "中柬航线", "柬中航线",
 ]
 
-# 第三板块（民航与行业动态）双重校验：除柬埔寨相关外，还必须命中行业核心词
+# 民航行业动态核心词（包含机场吞吐量、客流、出入境、代理风险、航司等）
 INDUSTRY_REQUIRED_KEYWORDS = [
     "airport", "aviation", "airline", "flight", "route", "cargo", "passenger",
+    "throughput", "traffic", "arrivals", "departures", "immigration", "visa",
     "ssca", "iata", "cata", "travel agent", "travel agency", "tour operator",
     "charter", "ticketing", "gds", "amadeus", "sabre", "travelsky", "c909",
     "arj21", "air cambodia", "cambodia airways", "sky angkor", "lanmei",
     "china eastern", "china southern", "xiamenair", "spring airlines",
     "airasia", "thai airways", "vietnam airlines", "singapore airlines",
+    "techo international", "siem reap angkor", "bsp", "default", "accreditation",
     "机场", "民航", "航空", "航司", "航班", "航线", "复航", "增班", "包机",
-    "首航", "交付", "客机", "货运", "客运", "票务", "代理人", "机票",
+    "首航", "交付", "客机", "货运", "客运", "票务", "代理人", "机票", "航协",
     "旅行社", "旅游团", "组团", "老年游", "银发游", "出境游", "首发团",
     "采风", "免签", "落地签", "过境", "德崇", "吴哥机场", "柬国航", "柬航",
     "东航", "南航", "厦航", "春秋航空", "春秋", "国航", "海航", "深航", "川航",
-    "直飞", "换季", "时刻", "执飞", "民航资源网", "中国民航",
+    "直飞", "换季", "时刻", "执飞", "民航资源网", "中国民航", "民航局",
+    "吞吐量", "客流量", "旅客量", "人次", "架次", "起降", "出入境", "入境人数",
+    "游客人数", "接待游客", "国际游客", "旅游部", "违约", "资质", "清退",
+]
+
+# 经济贸易旅游补充词（如美国对柬政策、双边经贸、游客数据等）
+ECON_TOURISM_KEYWORDS = [
+    "economy", "trade", "investment", "tariff", "sanction", "policy", "us ",
+    "united states", "tourism", "tourist", "arrivals", "visitors", "immigration",
+    "ministry of tourism", "ministry of commerce",
+    "经贸", "贸易", "投资", "关税", "制裁", "美国", "对柬", "政策", "旅游",
+    "游客", "国际游客", "入境人数", "接待游客", "出入境", "旅游部", "文旅",
 ]
 
 
@@ -100,13 +125,35 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
-def is_valid_and_relevant(title: str, source: str = "", category: str = "") -> bool:
+def classify_news(title: str, default_category: str) -> str:
+    """根据标题内容自动纠正归类，确保C909/航司/机场/代理等精准归入民航行业动态"""
+    lower = title.lower()
+    if any(kw in lower for kw in INDUSTRY_REQUIRED_KEYWORDS):
+        # 只要明确涉及民航、机场、航司、C909、吞吐量、代理、包机，强制归入民航行业动态
+        aviation_strong = [
+            "c909","c919", "arj21", "机场", "民航", "航空", "航司", "航班", "航线",
+            "复航", "增班", "包机", "首航", "客机", "吞吐量", "客流量", "起降",
+            "架次", "德崇", "iata", "cata", "ssca", "代理人", "旅行社",
+            "airport", "aviation", "airline", "flight", "route", "throughput",
+            "air cambodia", "cambodia airways", "sky angkor", "lanmei",
+        ]
+        if any(ak in lower for ak in aviation_strong):
+            return "民航行业动态"
+    return default_category
+
+
+def is_valid_and_relevant(title: str, source: str = "", category: str = "", link: str = "") -> bool:
     clean = title.strip()
-    if len(clean) < 6:
+    if len(clean) < 7:
         return False
     for pattern in INVALID_TITLE_PATTERNS:
         if re.match(pattern, clean, re.IGNORECASE):
             return False
+
+    if link:
+        for bp in BLOCKED_URL_PATTERNS:
+            if re.search(bp, link, re.IGNORECASE):
+                return False
 
     lower_text = f"{clean} {source}".lower()
     for noise in NOISE_KEYWORDS:
@@ -117,8 +164,8 @@ def is_valid_and_relevant(title: str, source: str = "", category: str = "") -> b
     if not any(kw in lower_text for kw in RELEVANCE_KEYWORDS):
         return False
 
-    # 第二层行业过滤：民航与行业动态板块必须命中航空/旅游业务词
-    if category == "民航与行业动态":
+    # 第二层行业过滤：民航行业动态板块必须命中航空/旅游/吞吐量/代理业务词
+    if category == "民航行业动态":
         if not any(kw in lower_text for kw in INDUSTRY_REQUIRED_KEYWORDS):
             return False
 
@@ -148,7 +195,7 @@ def entry_datetime(entry: Any) -> datetime | None:
     return None
 
 
-def is_recent_news(entry: Any, max_hours: int = 36) -> bool:
+def is_recent_news(entry: Any, max_hours: int = 48) -> bool:
     published = entry_datetime(entry)
     if published is None:
         return False
@@ -161,11 +208,15 @@ def has_chinese(text: str) -> bool:
 
 
 def clean_markdown_symbols(text: str) -> str:
+    """清理多余Markdown符号，但保留一、二、三、四标题的加粗"""
     lines = []
     for line in text.splitlines():
         cleaned = re.sub(r"^#{1,6}\s*", "", line)
-        cleaned = cleaned.replace("**", "")
         cleaned = re.sub(r"^\s*[\*\-]\s+", "", cleaned)
+        # 去掉正文里的 **，随后统一给 一、二、三、四 标题加上 **
+        cleaned = cleaned.replace("**", "").strip()
+        if re.match(r"^[一二三四]、", cleaned):
+            cleaned = f"**{cleaned}**"
         lines.append(cleaned)
     return "\n".join(lines).strip()
 
@@ -255,7 +306,7 @@ def build_feed_url(query: str, language: str = "en-US") -> str:
 
 
 def get_feed_configs() -> list[dict[str, Any]]:
-    # 严格保持“中文媒体头条”、“经贸与旅游”、“民航与行业动态”三大固定板块
+    # 严格保持“中文媒体头条”、“经济贸易旅游”、“民航行业动态”三大固定板块
     return [
         # ================= 1. 中文媒体头条（柬埔寨本地华文媒体） =================
         {
@@ -263,7 +314,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             "url": build_feed_url(
                 '("柬华日报" OR "柬中时报" OR "柬中時報" OR "柬埔寨头条" OR '
                 '"柬埔寨商业观察" OR "华商日报" OR "高棉日报" OR "柬埔寨通") '
-                '(Cambodia OR 柬埔寨) when:2d',
+                '(Cambodia OR 柬埔寨) when:3d',
                 "zh-CN",
             ),
             "limit": 12,
@@ -271,79 +322,92 @@ def get_feed_configs() -> list[dict[str, Any]]:
         {
             "category": "中文媒体头条",
             "url": build_feed_url(
-                '(site:cc-times.com OR site:jianhuadaily.com OR site:58cam.com) '
-                '(柬埔寨 OR 金边 OR 暹粒) when:2d',
+                '(site:cc-times.com OR site:jianhuadaily.com OR site:tnaot.cn OR site:58cam.com OR site:cambodiabusinesswatch.com) '
+                '(柬埔寨 OR 金边 OR 暹粒 OR 西港 OR 西哈努克港 OR 西哈努克市 OR 吴哥窟 OR 马德望 OR 七星海 OR 太子集团 OR 电诈) when:3d',
                 "zh-CN",
             ),
             "limit": 8,
         },
 
-        # ================= 2. 经贸与旅游（海外英文主流 + 国内主流央媒/省市文旅经贸） =================
+        # ================= 2. 经济贸易旅游（海外主流 + 国内央媒 + 游客统计 + 美国对柬政策） =================
         {
-            "category": "经贸与旅游",
+            "category": "经济贸易旅游",
             "url": build_feed_url(
                 '(Cambodia OR "Phnom Penh" OR "Siem Reap") '
                 '(economy OR trade OR investment OR tourism OR tourist OR "Ministry of Tourism" '
-                'OR "Ministry of Commerce" OR "Ministry of Information") '
+                'OR "Ministry of Commerce" OR "United States" OR US OR tariff OR sanction OR policy) '
                 '(site:khmertimeskh.com OR site:phnompenhpost.com OR site:freshnewsasia.com '
-                'OR site:akp.gov.kh OR site:cambodiadaily.com OR site:tourism.gov.kh) when:2d'
+                'OR site:akp.gov.kh OR site:cambodiadaily.com OR site:kiripost.com) when:3d'
             ),
             "limit": 12,
         },
-        # 2B: 国内主流央媒与财经媒体（新华网、中新网、人民网、澎湃、界面、一财等）定向采集
+        # 2B: 专门检索柬埔寨国际游客、出入境人数、旅游部统计及美国对柬政策（中英文双路）
         {
-            "category": "经贸与旅游",
+            "category": "经济贸易旅游",
             "url": build_feed_url(
-                '(site:news.cn OR site:chinanews.com.cn OR site:people.com.cn OR '
-                'site:thepaper.cn OR site:jiemian.com OR site:yicai.com) '
-                '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥" OR "中柬") when:2d',
+                '("Cambodia" OR "柬埔寨") '
+                '("international tourists" OR "foreign tourists" OR "tourist arrivals" OR "immigration" '
+                'OR "US policy" OR "US tariff" OR "国际游客" OR "游客人数" OR "接待游客" OR "出入境" '
+                'OR "入境人数" OR "旅游部" OR "美国对柬" OR "美国关税" OR "美国制裁") when:3d',
                 "zh-CN",
             ),
             "limit": 10,
         },
-        # 2C: 国内全网中柬经贸与省市文旅推介合作动态
+        # 2C: 国内主流央媒与财经媒体（新华网、中新网、人民网、澎湃、界面、一财等）定向采集
         {
-            "category": "经贸与旅游",
+            "category": "经济贸易旅游",
             "url": build_feed_url(
-                '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥" OR "中柬") '
-                '("文旅推介" OR "采风" OR "投资合作" OR "经贸合作" OR "代表团" OR '
-                '"双边贸易" OR "免签" OR "落地签" OR "文旅" OR "合作机会") when:2d',
+                '(site:news.cn OR site:chinanews.com.cn OR site:people.com.cn OR '
+                'site:thepaper.cn OR site:jiemian.com OR site:yicai.com) '
+                '("柬埔寨" OR "金边" OR "暹粒" OR "西港" OR "西哈努克" OR "吴哥" OR "中柬") when:3d',
                 "zh-CN",
             ),
-            "limit": 8,
+            "limit": 10,
         },
 
-        # ================= 3. 民航与行业动态（海外民航 + 国内航司/垂直民航网/搜狐百家号包机） =================
+        # ================= 3. 民航行业动态（吞吐量统计 + 德崇机场 + 航司 + IATA代理风险 + 包机） =================
+        # 3A: 英文民航、德崇机场、SSCA吞吐量统计及IATA代理风险监控
         {
-            "category": "民航与行业动态",
+            "category": "民航行业动态",
             "url": build_feed_url(
                 '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "Sihanoukville" OR '
                 '"Techo International Airport" OR "Siem Reap Angkor" OR "SSCA") '
-                '(airport OR aviation OR airline OR flight OR route OR cargo OR '
-                'passenger OR C909 OR "Air Cambodia" OR "Cambodia Airways" OR '
-                '"Sky Angkor" OR "Lanmei" OR "CATA" OR "travel agent" OR "travel agency") when:2d'
+                '(airport OR aviation OR airline OR flight OR route OR cargo OR passenger OR '
+                'throughput OR traffic OR arrivals OR C909 OR "Air Cambodia" OR "Cambodia Airways" OR '
+                '"Sky Angkor" OR "Lanmei" OR "CATA" OR "IATA" OR "travel agent" OR "travel agency") when:3d'
+            ),
+            "limit": 14,
+        },
+        # 3B: 中文专项检索：机场吞吐量、客流量、起降架次、出入境、德崇机场、民航局统计
+        {
+            "category": "民航行业动态",
+            "url": build_feed_url(
+                '("柬埔寨" OR "金边" OR "暹粒" OR "西港" OR "德崇" OR "吴哥机场") '
+                '("吞吐量" OR "客流量" OR "旅客量" OR "人次" OR "架次" OR "起降" OR '
+                '"出入境" OR "民航局" OR "民航国务秘书处" OR "德崇国际机场" OR "C909" OR "C919") when:3d',
+                "zh-CN",
             ),
             "limit": 12,
         },
-        # 3B: 国内民航垂直媒体 + 国内主要航司（国航/南航/东航/厦航/春秋/深航/川航）动态
+        # 3C: 国内民航垂直媒体 + 国内主要航司（国航/南航/东航/厦航/春秋/深航/川航）动态
         {
-            "category": "民航与行业动态",
+            "category": "民航行业动态",
             "url": build_feed_url(
                 '(site:carnoc.com OR site:caacnews.com.cn OR "民航资源网" OR "中国民航网" OR '
                 '"国航" OR "南航" OR "东航" OR "厦航" OR "春秋航空" OR "深航" OR "川航") '
                 '("柬埔寨" OR "金边" OR "暹粒" OR "西港" OR "德崇" OR "吴哥" OR "中柬航线" OR "柬国航") '
-                '("航线" OR "航班" OR "复航" OR "增班" OR "直飞" OR "包机" OR "交付" OR "C909" OR "时刻" OR "换季") when:2d',
+                '("航线" OR "航班" OR "复航" OR "增班" OR "直飞" OR "包机" OR "交付" OR "C909" OR "C919" OR "时刻" OR "换季") when:3d',
                 "zh-CN",
             ),
             "limit": 10,
         },
-        # 3C: 国内搜狐、网易、百家号及全网旅行社包机/首发团/银发游动态
+        # 3D: 机票代理人（IATA/CATA风险）及国内搜狐/网易/百家号旅行社包机动态
         {
-            "category": "民航与行业动态",
+            "category": "民航行业动态",
             "url": build_feed_url(
-                '(site:sohu.com OR site:163.com OR site:baijiahao.baidu.com OR "旅行社" OR "包机") '
                 '("柬埔寨" OR "金边" OR "暹粒" OR "吴哥" OR "西港") '
-                '("包机" OR "旅行社" OR "老年游" OR "银发游" OR "首发团" OR "出境游" OR "直飞") when:2d',
+                '("IATA" OR "CATA" OR "代理人" OR "票务" OR "旅行社" OR "包机" OR '
+                '"老年游" OR "银发游" OR "首发团" OR "出境游" OR "违约") when:3d',
                 "zh-CN",
             ),
             "limit": 10,
@@ -354,7 +418,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
 def collect_news() -> list[dict[str, str]]:
     import feedparser
 
-    log(f"开始采集柬埔寨及区域市场动态（覆盖36小时内防漏筛）：{TODAY}")
+    log(f"开始采集柬埔寨及区域市场动态（覆盖48小时内防漏筛）：{TODAY}")
     headers = {"User-Agent": "Mozilla/5.0 MarketAgent/1.0"}
     collected: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -369,7 +433,7 @@ def collect_news() -> list[dict[str, str]]:
             count = 0
 
             for entry in feed.entries:
-                if not is_recent_news(entry, max_hours=36):
+                if not is_recent_news(entry, max_hours=48):
                     continue
                 raw_title = str(getattr(entry, "title", "")).strip()
                 if not raw_title:
@@ -378,8 +442,10 @@ def collect_news() -> list[dict[str, str]]:
 
                 source = getattr(entry, "source", None)
                 source_name = getattr(source, "title", "") if source else ""
+                link = str(getattr(entry, "link", "")).strip()
 
-                if not is_valid_and_relevant(clean_title, source_name, cfg["category"]):
+                final_category = classify_news(clean_title, cfg["category"])
+                if not is_valid_and_relevant(clean_title, source_name, final_category, link):
                     continue
 
                 dedupe_key = re.sub(r"\W+", "", clean_title.lower())
@@ -388,10 +454,9 @@ def collect_news() -> list[dict[str, str]]:
                 seen.add(dedupe_key)
 
                 published = entry_datetime(entry)
-                link = str(getattr(entry, "link", "")).strip()
                 collected.append(
                     {
-                        "分类": cfg["category"],
+                        "分类": final_category,
                         "标题": clean_title,
                         "来源": source_name or "Google News",
                         "发布时间": published.strftime("%Y-%m-%d %H:%M") if published else "",
@@ -427,13 +492,13 @@ def make_analysis(items: list[dict[str, str]]) -> str:
 报告日期：{TODAY}（柬埔寨时间）。
 严格格式与篇幅要求：
 1. 不要输出“报告日期”“报告人”“柬埔寨航空与市场动态日报”等标题落款，直接从正文第一部分开始。
-2. 严禁使用任何 Markdown 符号（严禁出现 ###、**、*、- 等符号），每部分严格提炼 2 个核心要点，用【】标注要点标题（如【中柬经贸】【航线动态】【包机与旅游】【市场影响】）。
-3. 分为四个部分，小标题直接写：
-一、柬埔寨宏观经济与政策
-二、柬埔寨民航与机场
-三、行业动态（航司、代理人与旅行社）
-四、对金边航线市场的影响
-4. 过滤纯内政、普通农业等与航空经贸无关的杂讯；第四部分直接给出对金边航线客运/货运的业务影响判断，不重复前文数据。
+2. 四个部分的一级小标题必须加粗，严格按以下格式书写：
+**一、柬埔寨宏观经济与政策**
+**二、柬埔寨民航与机场**
+**三、行业动态（航司、代理人与旅行社）**
+**四、对金边航线市场的影响**
+3. 正文内严禁使用其他 Markdown 符号（严禁出现 ###、*、- 等符号），每部分严格提炼 2 个核心要点，用【】标注要点标题（如【中柬经贸】【吞吐与客流】【航线与机场】【市场影响】）。
+4. 重点关注机场吞吐量、国际游客/出入境数据、美国对柬政策、德崇机场、IATA代理风险及包机动态；过滤无关杂讯。第四部分直接给出对金边航线客运/货运的业务影响判断，不重复前文数据。
 5. 只依据所给新闻，不得编造事实、数据、航班或政策；信息不足时注明“需进一步核实”。中文输出，严格控制在 450—550 字之间。
 
 新闻列表：
@@ -452,6 +517,13 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         return f"AI综述暂不可用（原因：{safe_err[:140]}），以下为今日采集的分类新闻动态列表。"
 
 
+def format_analysis_html(analysis: str) -> str:
+    """将 **一、...** 转换为 HTML 加粗标签，其余安全转义"""
+    escaped = html.escape(analysis)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+    return escaped.replace("\n", "<br>")
+
+
 def render_report_html(
     date_str: str,
     update_time_str: str,
@@ -463,8 +535,8 @@ def render_report_html(
 ) -> str:
     categories = [
         "中文媒体头条",
-        "经贸与旅游",
-        "民航与行业动态",
+        "经济贸易旅游",
+        "民航行业动态",
     ]
 
     html_items = []
@@ -487,7 +559,7 @@ def render_report_html(
             )
         html_items.append("</ul>")
 
-    analysis_html = html.escape(analysis).replace("\n", "<br>")
+    analysis_html = format_analysis_html(analysis)
     back_link = (
         '<p><a href="../index.html">← 返回最新一期日报</a></p>'
         if is_archive_page
@@ -528,8 +600,8 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
 
     categories = [
         "中文媒体头条",
-        "经贸与旅游",
-        "民航与行业动态",
+        "经济贸易旅游",
+        "民航行业动态",
     ]
 
     run_stamp = NOW_KH.strftime("%Y-%m-%d_%H%M")
@@ -558,7 +630,13 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     doc.add_heading(f"柬埔寨每日动态（{TODAY}）", 0)
     doc.add_paragraph(f"生成时间：{NOW_KH.strftime('%Y-%m-%d %H:%M')}（柬埔寨时间）")
     doc.add_heading("今日核心动态综述", level=1)
-    doc.add_paragraph(analysis)
+    for line in analysis.splitlines():
+        p = doc.add_paragraph()
+        if line.startswith("**") and line.endswith("**"):
+            p.add_run(line.strip("*")).bold = True
+        else:
+            p.add_run(line)
+
     for category in categories:
         category_items = [n for n in items if n["分类"] == category]
         if category_items:
@@ -694,13 +772,17 @@ def notify() -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 2 or sys.argv[1] not in {"build", "notify"}:
-        print("用法：python run_daily.py build 或 python run_daily.py notify")
+    if len(sys.argv) != 2 or sys.argv[1] not in {"build", "notify", "all"}:
+        print("用法：python run_daily.py build | notify | all")
         return 2
     try:
-        if sys.argv[1] == "build":
+        cmd = sys.argv[1]
+        if cmd == "build":
             build()
-        else:
+        elif cmd == "notify":
+            notify()
+        elif cmd == "all":
+            build()
             notify()
         return 0
     except Exception as exc:
