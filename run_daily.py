@@ -441,7 +441,8 @@ def collect_news() -> list[dict[str, str]]:
                 if not raw_title:
                     continue
                 clean_title = raw_title.rsplit(" - ", 1)[0].strip()
-
+                if len(clean_title) > 120:
+                    continue
                 source = getattr(entry, "source", None)
                 source_name = getattr(source, "title", "") if source else ""
                 link = str(getattr(entry, "link", "")).strip()
