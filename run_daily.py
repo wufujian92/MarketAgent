@@ -490,7 +490,7 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         f"发布时间：{n['发布时间']}；链接：{n['链接']}"
         for i, n in enumerate(items, 1)
     )
-   prompt = f"""
+    prompt = f"""
 你是中国航空公司驻柬埔寨市场分析人员。请根据以下新闻，撰写简练精干的市场动态综述。
 报告日期：{TODAY}（柬埔寨时间）。
 严格格式与篇幅要求：
