@@ -16,6 +16,7 @@ import re
 import sys
 import time
 import urllib.parse
+import csv
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -210,16 +211,12 @@ def has_chinese(text: str) -> bool:
 
 
 def clean_markdown_symbols(text: str) -> str:
-    """清理多余Markdown符号，但保留一、二、三、四标题的加粗"""
+    """保留AI正文中的Markdown加粗与分条格式，仅清理多余标题符号。"""
     lines = []
-    for line in text.splitlines():
-        cleaned = re.sub(r"^#{1,6}\s*", "", line)
-        cleaned = re.sub(r"^\s*[\*\-]\s+", "", cleaned)
-        # 去掉正文里的 **，随后统一给 一、二、三、四 标题加上 **
-        cleaned = cleaned.replace("**", "").strip()
-        if re.match(r"^[一二三四]、", cleaned):
-            cleaned = f"**{cleaned}**"
-        lines.append(cleaned)
+    for line in (text or "").splitlines():
+        line = re.sub(r"^#{1,6}\s*", "", line).rstrip()
+        # 不删除 **，让HTML/Word可以突出重点词。
+        lines.append(line)
     return "\n".join(lines).strip()
 
 
@@ -373,7 +370,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             "category": "民航行业动态",
             "url": build_feed_url(
                 '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "Sihanoukville" OR '
-                '"Techo International Airport" OR "Siem Reap Angkor" OR "SSCA") '
+                '"Techo International Airport" OR "Siem Reap Angkor" OR "SSCA" OR "KTI") '
                 '(airport OR aviation OR airline OR flight OR route OR cargo OR passenger OR '
                 'throughput OR traffic OR arrivals OR C909 OR "Air Cambodia" OR "Cambodia Airways" OR '
                 '"Sky Angkor" OR "Lanmei" OR "CATA" OR "IATA" OR "travel agent" OR "travel agency") when:3d'
@@ -417,6 +414,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
    
 
         # ================= 4. 竞争对手监测 =================
+        # 航线映射口径：CA=KTI-PEK；ZH=KTI-SZX；HU（海南航空）执飞海口-KTI。
         # 监测公开新闻和航线公告；不代表实时GDS票价或库存
         {
             "category": "竞争对手监测",
@@ -537,56 +535,78 @@ def collect_news() -> list[dict[str, str]]:
     return collected
 
 
-def make_analysis(items: list[dict[str, str]]) -> str:
-    if not items:
-        return "截至本次采集，暂未检索到符合时间范围的新增市场动态。"
+def make_analysis(items: list[dict[str, str]], fare_rows: list[dict[str, str]] | None = None) -> str:
+    if not items and not fare_rows:
+        return "截至本次采集，暂无符合条件的新增市场动态或有效票价样本。"
     if not GEMINI_KEY:
-        return "未配置 GEMINI_API_KEY，以下为新闻原始列表，暂无AI综述。"
+        return "未配置 GEMINI_API_KEY，暂无AI综述；请查看新闻列表及票价对比表。"
+
     items = deduplicate_news(items, threshold=0.55)
     news_text = "\n".join(
-        f"{i}. [{n['分类']}] {n['标题']}；来源：{n['来源']}；"
-        f"发布时间：{n['发布时间']}；链接：{n['链接']}"
+        f"{i}. [{n['分类']}] {n['标题']}；来源：{n['来源']}；发布时间：{n['发布时间']}；链接：{n['链接']}"
         for i, n in enumerate(items, 1)
-    )
+    ) or "无新增新闻"
+    fare_text = "\n".join(
+        f"{r.get('采集渠道','')} | {r.get('航司','')} | {r.get('航线','')} | {r.get('舱位类型','')} | {r.get('价格','')} {r.get('币种','')} | 条件：{r.get('报价条件','')} | {r.get('采集时间','')}"
+        for r in (fare_rows or [])[:250]
+    ) or "本次未取得有效票价样本"
+    fare_comparison = fare_comparison_summary(fare_rows or [])
+
     prompt = f"""
-你是中国国际航空驻柬埔寨金边营业部的市场情报分析人员。根据新闻撰写可执行的市场日报。
+你是中国国际航空驻金边营业部的市场分析人员。请为金边营业部撰写内部市场日报AI综述。
 报告日期：{TODAY}（柬埔寨时间）。
 
-要求：只依据新闻事实，不得编造航班、票价、客座率、市场份额、代理人销量或政策；信息不足写“公开信息暂未披露/需进一步核实”。同一事件只分析一次，区分事实、趋势判断和业务推断。重点关注KTI—PEK/SZX、中国主要城市直飞，以及韩国/新加坡/泰国/越南中转。竞争航司覆盖柬埔寨航空/柬国航、东航、南航、深航、越航、泰航、亚洲航空、韩国航司；无新增新闻须明确写“本日未检索到明确新增动态”。中文输出约700—1000字，标题加粗，正文不用项目符号。
+【输出硬性要求】
+1. 只输出以下六个部分，不要添加“中国国际航空驻金边营业部市场日报”、报告日期、导语或重复标题；网页会自动显示报告标题和日期。
+2. 全文控制在1000个汉字以内，优先短句、分条展示；每条先写结论，关键航司、航线、价格差异、风险和动作使用**加粗**。
+3. 不写空话、套话、“公开信息无法核实……”等无业务价值的缺口罗列；没有有效信息的维度直接略写或写“本日无明确新增”。
+4. 严格区分新闻事实、数据事实和判断；不得编造航班、班次、票价、客座率、份额或客户信息。
+5. 航司与航线归属必须准确：**国航CA执飞KTI—PEK，深航ZH执飞KTI—SZX**。对竞争者的影响必须分别说明对CA北京航线、ZH深圳航线的影响，不得把SZX写成国航航线。
+6. **海口—金边航线由海南航空执飞**，按已明确的航司信息分析，不得写成“航司名称未披露”或猜测为南航。德崇国际机场三字码统一为**KTI**，不得写TIA。
+7. 行动建议必须由本日新闻或票价对比结果触发，不得擅自设置“立即执行/本周推进/持续监测”等时间命令，不得给用户下指令。用“建议：”写具体、可选择的业务动作。
+8. 若票价样本来自不同渠道，比较时必须注明相同出行日期、航线、舱等、行李/退改条件是否可比；条件不一致不得直接判定谁更便宜。
 
 **一、柬埔寨宏观经济与政策**
-概括GDP、贸易、投资、汇率、关税、就业、旅游政策等变化，分析其对商务客源、旅游客源、货运需求及成本的可能影响；无相关信息时说明监测空白。
+最多2—3条，提炼GDP、贸易、投资、汇率、关税、就业、旅游政策中与客运/货运直接相关的变化。
 
 **二、柬埔寨民航与机场**
-关注德崇机场、暹粒及西港机场、机场吞吐量、客流、航权、航线网络及监管政策。
+最多2—3条，关注KTI及柬埔寨其他机场、航线开通/增班、机场客流和监管变化。机场名称后代码使用KTI。
 
-**三、航司、代理人与旅行社竞争监测**
-按上述航司归纳航线、班次、运力、公开票价信息及销售合作变化；特别识别KTI—PEK/SZX、中国主要城市直飞，以及经首尔/新加坡/曼谷/河内/胡志明中转的竞争。总结代理人、旅行社、团队游、包机及渠道变化。明确已核实动态与未检索到的信息。
+**三、航司、代理人与渠道竞争**
+按实际新闻及票价数据识别柬埔寨航空/柬国航、东航MU、南航CZ、深航ZH、越航、泰航、亚洲航空及韩国航司。重点比较KTI—PEK（CA）、KTI—SZX（ZH）、中国主要城市直飞，以及经首尔/新加坡/曼谷等中转的替代产品。海口—金边航线按海南航空分析。没有证据的航司不写“排班稳定”等推断。
 
-**四、对金边航线经营影响**
-分别分析客运、货运、收益、竞争、市场机会、风险六个维度。每项尽量写清“新闻事实—市场判断—对国航影响”。客运关注客源规模、商务/旅游结构、单向客流及中转流向；货运关注成衣纺织、电子及高价值货物、出口市场与关税风险；收益关注票价竞争、舱位供给、客座率及收益压力，但不得编造数值；竞争关注直飞和区域中转；机会关注新增航线、旅游活动、商务投资、团队及联运；风险关注地缘政治、治安、关税、季节性、代理人信用及运力过剩。无依据的维度注明需进一步核实。
+**四、对国航及深航经营影响**
+分条写：
+- **客运**：客源流向、商务/旅游/探亲结构变化。
+- **收益**：票价样本显示的价差、低价渠道或新增运力带来的压力。
+- **竞争**：分别说明对**CA KTI—PEK**和**ZH KTI—SZX**的影响；必要时分析其他中国直飞及日韩/东南亚中转替代。
+- **货运**：只写有新闻依据的货源、出口及政策影响。
+- **机会与风险**：各提炼最重要的一点，不要重复前文。
 
-**五、次日及近期行动建议**
-必须给出具体动作，覆盖销售、渠道、客源、货运、客户拜访、协同工作。销售方面跟进重点客户、重点航班日期及团队需求；渠道方面拜访核心代理人、沟通票价与团队政策、核查出票表现；客源方面开发商务客户、在柬中资企业、旅游团、留学生及探亲客源；货运方面拜访重点货代，摸排成衣/电子/高价值货源并跟踪出口政策；客户拜访列出对象类型、拜访目的和预期产出，不得编造客户名称；协同方面与国航相关部门、深航、机场、地服、货站及旅行社共享信息、明确跟进责任。按“立即执行/本周推进/持续监测”提出动作；无法由新闻触发的标注为常规建议。
+**五、国航/深航行动建议**
+根据上述事实提出2—4条具体建议，明确对象/航线/渠道/产品及建议核查或调整的事项。分别考虑国航CA北京线、深航ZH深圳线、代理人/OTA渠道、重点企业/旅行社和货运代理；没有事实支撑的建议不写。语气为建议，不使用命令式时间安排。
 
-**六、竞争与宏观监测缺口**
-列明公开新闻无法确认的实时票价、GDS库存、航班销售、代理人出票量、货运价格等数据，并建议通过GDS/订座系统、航司官网、代理人访谈和货代拜访补齐。不得把新闻检索结果描述为实时库存或实时票价。
+**六、票价监测摘要**
+若有有效样本，列出最值得关注的2—4组同条件价差，注明航司、航线、舱等、渠道及采集价格；说明CA/ZH与CZ/MU/MF的价差和可采取的动作。若无有效样本，仅写“本次未取得可比票价样本”，不填充无关文字。
 
-新闻列表：
+【新闻】
 {news_text}
-"""
 
+【实际采集到的票价样本；没有列出的渠道不得声称已监测】
+{fare_text}
+
+【同条件票价初步对比】
+{fare_comparison}
+"""
     try:
-        result = gemini_generate(prompt, timeout=60)
-        if not result:
-            return "AI未生成综述，请查看新闻列表。"
-        return clean_markdown_symbols(result)
+        result = gemini_generate(prompt, timeout=75)
+        return clean_markdown_symbols(result) if result else "AI未生成综述，请查看新闻列表及票价表。"
     except Exception as exc:
         safe_err = re.sub(r"(key=)[^&\s\"']+", r"\1***", str(exc))
         if GEMINI_KEY:
             safe_err = safe_err.replace(GEMINI_KEY, "***")
         log(f"[警告] Gemini分析失败：{safe_err}")
-        return f"AI综述暂不可用（原因：{safe_err[:140]}），以下为今日采集的分类新闻动态列表。"
+        return "AI综述暂不可用，请查看新闻列表及票价对比表。"
 
 
 def format_analysis_html(analysis: str) -> str:
@@ -639,6 +659,8 @@ def render_report_html(
         html_items.append("</ul>")
 
     analysis_html = format_analysis_html(analysis)
+    fare_file = (f"../../reports/fares/{FARE_XLSX_PATH.name}" if is_archive_page else f"../reports/fares/{FARE_XLSX_PATH.name}") if FARE_XLSX_PATH.exists() else ""
+    fare_link_html = f'<p><a href="{html.escape(fare_file, quote=True)}">下载当日票价对比Excel</a></p>' if fare_file else ""
     back_link = (
         '<p><a href="../index.html">← 返回最新一期日报</a></p>'
         if is_archive_page
@@ -665,7 +687,7 @@ footer{{margin-top:36px;color:#888;font-size:12px}}
 {back_link}
 <h1>柬埔寨每日动态</h1>
 <p>报告日期：{date_str}｜更新时间：{update_time_str}（柬埔寨时间）｜新闻数量：{count}</p>
-<div class="summary"><strong>今日核心动态综述</strong><br><br>{analysis_html}</div>
+<div class="summary"><strong>今日核心动态综述</strong><br><br>{analysis_html}{fare_link_html}</div>
 {''.join(html_items) if html_items else '<p>暂未监测到符合条件的新增新闻。</p>'}
 {archive_links_html}
 <footer>
@@ -682,7 +704,7 @@ footer{{margin-top:36px;color:#888;font-size:12px}}
 </html>"""
 
 
-def save_reports(items: list[dict[str, str]], analysis: str) -> None:
+def save_reports(items: list[dict[str, str]], analysis: str, fare_rows: list[dict[str, str]] | None = None) -> None:
     import pandas as pd
     from docx import Document
 
@@ -707,14 +729,16 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
         "monitoring_scope": [
             "柬埔寨航空/柬国航", "东航", "南航", "深航", "越航", "泰航",
             "亚洲航空", "韩国航司", "代理人及旅行社",
+            "国航CA：KTI-PEK；深航ZH：KTI-SZX",
+            "海南航空：海口-KTI；竞品CZ/MU/MF及其他中国/日韩/东南亚航司",
             "KTI-PEK/SZX", "金边至中国主要城市直飞",
             "韩国/新加坡/泰国/越南中转",
             "GDP、贸易、投资、汇率、关税、就业、旅游政策"
         ],
-        "data_limitations": [
-            "公开新闻监测不等于实时GDS库存、实时票价或代理人出票数据",
-            "未检索到公开报道不代表航司没有调整"
-        ],
+        "fare_monitoring": "票价对比仅展示本次成功采集且可追溯的样本；未配置或被网站拦截的渠道不视为已采集。",
+        "fare_count": len(fare_rows or []),
+        "fare_comparison": fare_comparison_summary(fare_rows or []),
+        "fare_quotes": fare_rows or [],
         "news": items,
     }
     serialized = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -731,11 +755,14 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     doc.add_paragraph(f"生成时间：{NOW_KH.strftime('%Y-%m-%d %H:%M')}（柬埔寨时间）")
     doc.add_heading("今日核心动态综述", level=1)
     for line in analysis.splitlines():
-        p = doc.add_paragraph()
-        if line.startswith("**") and line.endswith("**"):
-            p.add_run(line.strip("*")).bold = True
-        else:
-            p.add_run(line)
+        p = doc.add_paragraph(style="List Bullet" if re.match(r"^\s*[-•]\s+", line) else None)
+        line = re.sub(r"^\s*[-•]\s+", "", line)
+        parts = re.split(r"(\*\*.*?\*\*)", line)
+        for part in parts:
+            if part.startswith("**") and part.endswith("**"):
+                p.add_run(part[2:-2]).bold = True
+            elif part:
+                p.add_run(part)
 
     for category in categories:
         category_items = [n for n in items if n["分类"] == category]
@@ -790,12 +817,237 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
     log("Excel、Word、JSON及历史归档网页报告已全部生成。")
 
 
+
+# ======================== 票价监测模块 ========================
+FARE_CONFIG_PATH = BASE_DIR / "fare_watch_config.json"
+FARE_DIR = REPORTS_DIR / "fares"
+FARE_DIR.mkdir(exist_ok=True)
+FARE_CSV_PATH = FARE_DIR / f"fare_quotes_{TODAY}.csv"
+FARE_XLSX_PATH = FARE_DIR / f"票价对比_{TODAY}.xlsx"
+
+DEFAULT_FARE_CONFIG = {
+    "说明": "需按各网站允许的访问方式配置URL和CSS选择器。不要绕过登录、验证码或反爬限制。",
+    "dates": [(NOW_KH + timedelta(days=d)).strftime("%Y-%m-%d") for d in (7, 14, 30)],
+    "origins": ["KTI"],
+    "destinations": ["PEK", "SZX", "CAN", "PVG", "SHA", "CTU", "CKG", "HGH", "XMN", "FOC", "WNZ", "ICN", "PUS", "NRT", "KIX", "SIN", "BKK", "LHR", "CDG", "FRA", "AMS", "JFK", "LAX", "YVR", "YYZ"],
+    "carriers": ["CA", "CZ", "MU", "ZH", "MF"],
+    "cabins": ["economy", "business"],
+    "sources": [
+        {"name": "Trip.com", "enabled": False, "url_template": "", "price_selector": "", "carrier_selector": "", "flight_selector": "", "currency": "USD"},
+        {"name": "携程", "enabled": False, "url_template": "", "price_selector": "", "carrier_selector": "", "flight_selector": "", "currency": "CNY"},
+        {"name": "同程", "enabled": False, "url_template": "", "price_selector": "", "carrier_selector": "", "flight_selector": "", "currency": "CNY"},
+        {"name": "去哪儿", "enabled": False, "url_template": "", "price_selector": "", "carrier_selector": "", "flight_selector": "", "currency": "CNY"},
+        {"name": "Skyscanner", "enabled": False, "url_template": "", "price_selector": "", "carrier_selector": "", "flight_selector": "", "currency": "USD"},
+        {"name": "航司官网", "enabled": False, "url_template": "", "price_selector": "", "carrier_selector": "", "flight_selector": "", "currency": "USD"},
+        {"name": "代理人报价", "enabled": False, "url_template": "", "price_selector": "", "carrier_selector": "", "flight_selector": "", "currency": "USD"}
+    ]
+}
+
+
+def ensure_fare_config() -> dict[str, Any]:
+    if not FARE_CONFIG_PATH.exists():
+        FARE_CONFIG_PATH.write_text(json.dumps(DEFAULT_FARE_CONFIG, ensure_ascii=False, indent=2), encoding="utf-8")
+        log(f"已生成票价采集配置模板：{FARE_CONFIG_PATH.name}（需配置各渠道URL/选择器后启用）")
+    try:
+        return json.loads(FARE_CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log(f"[警告] 票价配置读取失败：{exc}")
+        return DEFAULT_FARE_CONFIG
+
+
+def ensure_agent_quote_template() -> None:
+    path = FARE_DIR / "agent_quotes.csv"
+    if not path.exists():
+        fields = ["采集日期", "出行日期", "采集渠道", "航司", "航线", "舱位类型", "价格", "币种", "航班信息", "报价条件", "来源链接", "采集时间"]
+        with path.open("w", encoding="utf-8-sig", newline="") as f:
+            csv.DictWriter(f, fieldnames=fields).writeheader()
+
+
+def _parse_price(text: str) -> tuple[str, str] | None:
+    value = (text or "").replace(",", "").replace("，", "")
+    m = re.search(r"(USD|US\$|CNY|RMB|￥|\$|HKD|EUR)\s*([0-9]+(?:\.[0-9]{1,2})?)|([0-9]+(?:\.[0-9]{1,2})?)\s*(USD|CNY|RMB|HKD|EUR)", value, re.I)
+    if m:
+        if m.group(2):
+            return m.group(2), m.group(1).upper().replace("US$", "USD").replace("RMB", "CNY").replace("￥", "CNY").replace("$", "USD")
+        return m.group(3), m.group(4).upper().replace("RMB", "CNY")
+    # 仅当配置渠道明确指定币种时，由调用方补币种；此处不猜测货币。
+    m = re.search(r"(?:￥|¥)\s*([0-9,]+(?:\.[0-9]{1,2})?)", text or "")
+    if m:
+        return m.group(1).replace(",", ""), "CNY"
+    return None
+
+
+def collect_fares() -> list[dict[str, str]]:
+    """可配置的Playwright网页采集器；不绕过登录/验证码/访问限制。"""
+    cfg = ensure_fare_config()
+    ensure_agent_quote_template()
+    sources = [x for x in cfg.get("sources", []) if x.get("enabled") and x.get("url_template")]
+    rows: list[dict[str, str]] = []
+    if sources:
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception:
+            log("[警告] 未安装Playwright，跳过网页票价采集。安装：pip install playwright；随后执行 playwright install chromium")
+            sources = []
+    dates = cfg.get("dates", [TODAY])
+    origins = cfg.get("origins", ["KTI"])
+    destinations = cfg.get("destinations", [])
+    carriers = cfg.get("carriers", ["CA", "CZ", "MU", "ZH", "MF"])
+    cabins = cfg.get("cabins", ["economy", "business"])
+    if sources:
+      with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        for source in sources:
+            for origin in origins:
+                for dest in destinations:
+                    for date in dates:
+                        for cabin in cabins:
+                            carrier_queries = carriers if "{carrier}" in source["url_template"] else ["ALL"]
+                            for carrier in carrier_queries:
+                                url = source["url_template"].format(origin=origin, destination=dest, date=date, cabin=cabin, carrier=carrier)
+                                page = None
+                                try:
+                                    page = browser.new_page(locale="zh-CN")
+                                    page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                                    page.wait_for_timeout(int(source.get("wait_ms", 2500)))
+                                    price_nodes = page.locator(source.get("price_selector", "")).all() if source.get("price_selector") else []
+                                    carrier_nodes = page.locator(source.get("carrier_selector", "")).all() if source.get("carrier_selector") else []
+                                    if carrier == "ALL" and not carrier_nodes:
+                                        raise ValueError("全航司查询必须配置 carrier_selector，避免把未识别航司误记为目标航司")
+                                    flight_nodes = page.locator(source.get("flight_selector", "")).all() if source.get("flight_selector") else []
+                                    for i, node in enumerate(price_nodes[:30]):
+                                        raw_price = node.inner_text(timeout=3000).strip()
+                                        parsed = _parse_price(raw_price)
+                                        if not parsed:
+                                            # 只有配置币种明确时，才允许从纯数字价格提取。
+                                            m = re.search(r"[0-9][0-9,]*(?:\.[0-9]{1,2})?", raw_price)
+                                            if not m or not source.get("currency"):
+                                                continue
+                                            parsed = (m.group(0).replace(",", ""), source["currency"])
+                                        carrier_text = carrier_nodes[i].inner_text(timeout=2000).strip() if i < len(carrier_nodes) else ""
+                                        if carrier == "ALL":
+                                            matched = next((code for code in carriers if code in carrier_text.upper()), "")
+                                            if not matched:
+                                                continue
+                                            actual_carrier = matched
+                                        else:
+                                            if carrier_text and carrier not in carrier_text.upper():
+                                                continue
+                                            actual_carrier = carrier
+                                        flight_text = flight_nodes[i].inner_text(timeout=2000).strip() if i < len(flight_nodes) else ""
+                                        rows.append({
+                                            "采集日期": TODAY, "出行日期": str(date), "采集渠道": source["name"],
+                                            "航司": actual_carrier, "航线": f"{origin}-{dest}", "舱位类型": cabin,
+                                            "价格": parsed[0], "币种": parsed[1], "航班信息": flight_text,
+                                            "报价条件": source.get("fare_conditions", "未核实：页面未结构化提供"),
+                                            "来源链接": url, "采集时间": NOW_KH.strftime("%Y-%m-%d %H:%M")
+                                        })
+                                except Exception as exc:
+                                    log(f"[票价采集跳过] {source['name']} {origin}-{dest} {date} {carrier}/{cabin}: {str(exc)[:120]}")
+                                finally:
+                                    if page:
+                                        page.close()
+        browser.close()
+    # 代理人报价CSV可与网页采集结果合并，字段同上。
+    agent_csv = FARE_DIR / "agent_quotes.csv"
+    if agent_csv.exists():
+        try:
+            with agent_csv.open("r", encoding="utf-8-sig", newline="") as f:
+                rows.extend(list(csv.DictReader(f)))
+        except Exception as exc:
+            log(f"[警告] 代理人报价CSV读取失败：{exc}")
+    # 只保留有价格、币种、航线、舱等的可比较记录。
+    rows = [r for r in rows if r.get("价格") and r.get("币种") and r.get("航线") and r.get("舱位类型")]
+    if rows:
+        try:
+            import pandas as pd
+            df = pd.DataFrame(rows)
+            group_cols = [c for c in ["出行日期", "航线", "舱位类型", "币种", "报价条件"] if c in df.columns]
+            if group_cols:
+                numeric = pd.to_numeric(df["价格"].astype(str).str.replace(",", "", regex=False), errors="coerce")
+                df["同组最低价"] = numeric.groupby([df[c] for c in group_cols]).transform("min")
+                df["同组最高价"] = numeric.groupby([df[c] for c in group_cols]).transform("max")
+                df["高于最低价%"] = ((numeric / df["同组最低价"] - 1) * 100).round(1)
+            df.to_csv(FARE_CSV_PATH, index=False, encoding="utf-8-sig")
+            df.to_excel(FARE_XLSX_PATH, index=False)
+            # 以同日期/航线/舱等/币种/报价条件分组，最低价标绿、最高价标红。
+            from openpyxl import load_workbook
+            from openpyxl.styles import Font, PatternFill, Alignment
+            wb = load_workbook(FARE_XLSX_PATH)
+            ws = wb.active
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            headers = {cell.value: cell.column for cell in ws[1]}
+            for cell in ws[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = PatternFill("solid", fgColor="24476B")
+                cell.alignment = Alignment(horizontal="center")
+            price_col = headers.get("价格")
+            if price_col:
+                grouped_rows = {}
+                for row_idx in range(2, ws.max_row + 1):
+                    key = tuple(ws.cell(row_idx, headers[c]).value for c in group_cols)
+                    try:
+                        value = float(str(ws.cell(row_idx, price_col).value).replace(",", ""))
+                    except (TypeError, ValueError):
+                        continue
+                    grouped_rows.setdefault(key, []).append((row_idx, value))
+                for group_key, values in grouped_rows.items():
+                    condition_value = str(group_key[-1]) if group_key else ""
+                    if not condition_value or any(flag in condition_value for flag in ("未核实", "未结构化", "未知")) or len(values) < 2:
+                        continue
+                    lo, hi = min(v for _, v in values), max(v for _, v in values)
+                    for row_idx, value in values:
+                        cell = ws.cell(row_idx, price_col)
+                        if value == lo:
+                            cell.fill = PatternFill("solid", fgColor="D9EAD3")
+                            cell.font = Font(bold=True, color="274E13")
+                        elif value == hi:
+                            cell.fill = PatternFill("solid", fgColor="F4CCCC")
+                            cell.font = Font(bold=True, color="990000")
+            for col in ws.columns:
+                letter = col[0].column_letter
+                ws.column_dimensions[letter].width = min(max(max(len(str(c.value or "")) for c in col) + 2, 12), 42)
+            wb.save(FARE_XLSX_PATH)
+            log(f"票价采集完成：{len(rows)}条有效报价样本；已生成差异标色Excel。")
+        except Exception as exc:
+            log(f"[警告] 票价结果保存失败：{exc}")
+    else:
+        log("票价监测未取得有效样本；不会生成虚构票价或比较结论。")
+    return rows
+
+
+def fare_comparison_summary(rows: list[dict[str, str]]) -> str:
+    if not rows:
+        return "本次未取得有效票价样本。"
+    groups: dict[tuple[str, ...], list[dict[str, str]]] = {}
+    for r in rows:
+        condition = str(r.get("报价条件", "")).strip()
+        if not condition or any(flag in condition for flag in ("未核实", "未结构化", "未知")):
+            continue
+        key = (r.get("出行日期", ""), r.get("航线", ""), r.get("舱位类型", ""), r.get("币种", ""), condition)
+        groups.setdefault(key, []).append(r)
+    lines = []
+    for key, vals in groups.items():
+        if len(vals) < 2:
+            continue
+        try:
+            vals = sorted(vals, key=lambda x: float(str(x.get("价格", "")).replace(",", "")))
+        except ValueError:
+            continue
+        low, high = vals[0], vals[-1]
+        if low.get("采集渠道") == high.get("采集渠道") and low.get("航司") == high.get("航司"):
+            continue
+        lines.append(f"{key[0]} {key[1]} {key[2]}（条件：{key[4]}）：最低 {low.get('航司')}@{low.get('采集渠道')} {low.get('价格')} {key[3]}；最高 {high.get('航司')}@{high.get('采集渠道')} {high.get('价格')} {key[3]}。")
+    return "\\n".join(lines[:30]) if lines else "已采集报价，但未形成同日期、同航线、同舱等、同币种的跨渠道可比组。"
+
 def build() -> None:
     news = collect_news()
     news = translate_titles_to_zh(news)
     news = deduplicate_news(news)
-    analysis = make_analysis(news)
-    save_reports(news, analysis)
+    fare_rows = collect_fares()
+    analysis = make_analysis(news, fare_rows)
+    save_reports(news, analysis, fare_rows)
     log("BUILD_SUCCESS")
 
 def notify() -> None:
