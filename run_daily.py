@@ -17,13 +17,12 @@ import sys
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import requests
-
+from difflib import SequenceMatcher
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
 
@@ -86,7 +85,7 @@ NOISE_KEYWORDS = [
 RELEVANCE_KEYWORDS = [
     "cambodia", "phnom penh", "siem reap", "sihanoukville", "techo",
     "angkor", "ssca", "air cambodia", "cambodia airways", "sky angkor",
-    "lanmei", "khmer", "pnh", "sai", "kos", "kti", "c909", "c919", "arj21",
+    "lanmei", "khmer", "pnh", "sai", "kos", "kti", "c909", "c919","arj21",
     "柬埔寨", "金边", "暹粒", "西港", "西哈努克", "德崇", "吴哥",
     "柬航", "柬国航", "天空吴哥", "澜湄", "中柬", "柬中", "柬华", "高棉",
     "中柬航线", "柬中航线",
@@ -127,9 +126,12 @@ def log(message: str) -> None:
 
 
 def classify_news(title: str, default_category: str) -> str:
-    """根据标题内容自动纠正归类，确保C909/航司/机场/代理等精准归入民航行业动态"""
+    """根据标题内容自动纠正归类；竞争监测专栏保留独立分类。"""
     lower = title.lower()
+    if default_category == "竞争对手监测":
+        return default_category
     if any(kw in lower for kw in INDUSTRY_REQUIRED_KEYWORDS):
+        # 只要明确涉及民航、机场、航司、C909、吞吐量、代理、包机，强制归入民航行业动态
         aviation_strong = [
             "c909", "arj21", "机场", "民航", "航空", "航司", "航班", "航线",
             "复航", "增班", "包机", "首航", "客机", "吞吐量", "客流量", "起降",
@@ -207,67 +209,13 @@ def has_chinese(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
 
 
-def deduplicate_news(news_list: list[dict[str, str]], threshold: float = 0.55) -> list[dict[str, str]]:
-    """双重去重：核心事件跨语言指纹 + 标题字面相似度过滤（确保网页列表与AI综述均无重复报道）"""
-    unique_news: list[dict[str, str]] = []
-    seen_events: set[str] = set()
-
-    for item in news_list:
-        title = item.get("标题", "").strip() if isinstance(item, dict) else str(item).strip()
-        if not title:
-            continue
-
-        # 1. 清洗常见前缀（如 "视频 | "、"快讯 | "）及尾巴（如 "--国际"）
-        clean_title = re.sub(r"^(视频\s*\|\s*|快讯\s*\|\s*|图集\s*\|\s*)", "", title)
-        clean_title = re.sub(r"--[^\s]+$", "", clean_title).strip()
-        lower_title = clean_title.lower()
-
-        # 2. 识别跨语言/多角度同事件指纹
-        event_key = None
-        if "德崇" in clean_title and any(
-            k in lower_title for k in ["奖", "最美", "versailles", "凡尔赛", "名录"]
-        ):
-            event_key = "德崇机场获奖"
-        elif "公安部" in clean_title and "电诈" in clean_title and "踏勘" in clean_title:
-            event_key = "中柬公安踏勘电诈园区"
-        elif "公安部" in clean_title and "电诈" in clean_title and "380" in clean_title:
-            event_key = "中柬警方铲除380电诈窝点"
-        elif "乌兹别克斯坦" in clean_title and any(k in clean_title for k in ["28班", "航权", "协议", "航班"]):
-            event_key = "柬乌达成28班航权协议"
-        elif "海口" in clean_title and "金边" in clean_title and any(k in clean_title for k in ["开通", "首航", "新航线"]):
-            event_key = "海口金边航线开通"
-
-        if event_key:
-            if event_key in seen_events:
-                continue
-            seen_events.add(event_key)
-
-        # 3. 常规字面相似度过滤（去掉标点与空格后比对，精度更高）
-        norm_current = re.sub(r"[\W_]+", "", lower_title)
-        is_duplicate = False
-        for existing in unique_news:
-            existing_title = existing.get("标题", "").strip() if isinstance(existing, dict) else str(existing).strip()
-            existing_clean = re.sub(r"^(视频\s*\|\s*|快讯\s*\|\s*|图集\s*\|\s*)", "", existing_title)
-            existing_clean = re.sub(r"--[^\s]+$", "", existing_clean).strip()
-            norm_existing = re.sub(r"[\W_]+", "", existing_clean.lower())
-
-            if SequenceMatcher(None, norm_current, norm_existing).ratio() >= threshold:
-                is_duplicate = True
-                break
-
-        if not is_duplicate:
-            unique_news.append(item)
-
-    log(f"新闻去重完成：原始 {len(news_list)} 条 -> 去重后保留 {len(unique_news)} 条。")
-    return unique_news
-
-
 def clean_markdown_symbols(text: str) -> str:
     """清理多余Markdown符号，但保留一、二、三、四标题的加粗"""
     lines = []
     for line in text.splitlines():
         cleaned = re.sub(r"^#{1,6}\s*", "", line)
         cleaned = re.sub(r"^\s*[\*\-]\s+", "", cleaned)
+        # 去掉正文里的 **，随后统一给 一、二、三、四 标题加上 **
         cleaned = cleaned.replace("**", "").strip()
         if re.match(r"^[一二三四]、", cleaned):
             cleaned = f"**{cleaned}**"
@@ -360,6 +308,7 @@ def build_feed_url(query: str, language: str = "en-US") -> str:
 
 
 def get_feed_configs() -> list[dict[str, Any]]:
+    # 严格保持“中文媒体头条”、“经济贸易旅游”、“民航行业动态”三大固定板块
     return [
         # ================= 1. 中文媒体头条（柬埔寨本地华文媒体） =================
         {
@@ -394,6 +343,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 12,
         },
+        # 2B: 专门检索柬埔寨国际游客、出入境人数、旅游部统计及美国对柬政策（中英文双路）
         {
             "category": "经济贸易旅游",
             "url": build_feed_url(
@@ -405,6 +355,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
+        # 2C: 国内主流央媒与财经媒体（新华网、中新网、人民网、澎湃、界面、一财等）定向采集
         {
             "category": "经济贸易旅游",
             "url": build_feed_url(
@@ -417,6 +368,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
         },
 
         # ================= 3. 民航行业动态（吞吐量统计 + 德崇机场 + 航司 + IATA代理风险 + 包机） =================
+        # 3A: 英文民航、德崇机场、SSCA吞吐量统计及IATA代理风险监控
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -428,6 +380,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 14,
         },
+        # 3B: 中文专项检索：机场吞吐量、客流量、起降架次、出入境、德崇机场、民航局统计
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -438,6 +391,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 12,
         },
+        # 3C: 国内民航垂直媒体 + 国内主要航司（国航/南航/东航/厦航/春秋/深航/川航）动态
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -449,6 +403,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
+                # 3D: 机票代理人（IATA/CATA风险）及国内搜狐/网易/百家号旅行社包机动态
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -459,7 +414,63 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
+   
+
+        # ================= 4. 竞争对手监测 =================
+        # 监测公开新闻和航线公告；不代表实时GDS票价或库存
+        {
+            "category": "竞争对手监测",
+            "url": build_feed_url(
+                '("Cambodia" OR "Phnom Penh" OR "Techo" OR "KTI" OR "PNH" OR 柬埔寨 OR 金边 OR 德崇) '
+                '("Air Cambodia" OR "Cambodia Airways" OR "柬埔寨航空" OR "柬国航" OR '
+                '"China Eastern" OR "东航" OR "China Southern" OR "南航" OR '
+                '"Shenzhen Airlines" OR "深航" OR "Vietnam Airlines" OR "越南航空" OR '
+                '"Thai Airways" OR "泰国航空" OR AirAsia OR "亚洲航空" OR '
+                '"Korean Air" OR "大韩航空" OR Asiana OR "韩亚航空") '
+                '(route OR flight OR frequency OR schedule OR fare OR ticket OR price OR capacity OR '
+                '航线 OR 航班 OR 班次 OR 时刻 OR 票价 OR 运力 OR 增班 OR 复航) when:7d',
+                "en-US",
+            ),
+            "limit": 25,
+        },
+        {
+            "category": "竞争对手监测",
+            "url": build_feed_url(
+                '("金边" OR "柬埔寨" OR "德崇" OR "KTI" OR "PNH") '
+                '("北京" OR "深圳" OR "广州" OR "昆明" OR "海口" OR "上海" OR "成都" OR '
+                '"新加坡" OR "曼谷" OR "河内" OR "胡志明" OR "首尔" OR "釜山") '
+                '("航班" OR "航线" OR "机票" OR "票价" OR "增班" OR "减班" OR "旅行社" OR '
+                '"代理人" OR "包机" OR "团队") when:7d',
+                "zh-CN",
+            ),
+            "limit": 20,
+        },
+        {
+            "category": "竞争对手监测",
+            "url": build_feed_url(
+                '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "KTI" OR "PNH" OR 柬埔寨 OR 金边) '
+                '("travel agency" OR "tour operator" OR "IATA agent" OR "ticket agent" OR '
+                '旅行社 OR 代理人 OR 票务 OR 包机 OR 团队游 OR 组团) '
+                '(airline OR flight OR fare OR ticket OR route OR 航司 OR 航班 OR 票价) when:7d',
+                "en-US",
+            ),
+            "limit": 15,
+        },
+        # ================= 5. 宏观经济与政策专项监测 =================
+        {
+            "category": "经济贸易旅游",
+            "url": build_feed_url(
+                '("Cambodia" OR "柬埔寨") '
+                '(GDP OR economy OR trade OR export OR import OR investment OR FDI OR tariff OR '
+                'exchange rate OR riel OR employment OR wage OR tourism policy OR visa OR '
+                '经济增长 OR 贸易 OR 出口 OR 投资 OR 关税 OR 汇率 OR 就业 OR 工资 OR 旅游政策 OR 免签) '
+                'when:7d',
+                "en-US",
+            ),
+            "limit": 18,
+        },
     ]
+
 
 
 def collect_news() -> list[dict[str, str]]:
@@ -520,7 +531,9 @@ def collect_news() -> list[dict[str, str]]:
             log(f"[警告] {cfg['category']}采集失败：{exc}")
 
     collected.sort(key=lambda x: x["发布时间"], reverse=True)
-    log(f"采集完成，共获得 {len(collected)} 条高相关去重新闻。")
+    before = len(collected)
+    collected = deduplicate_news(collected)
+    log(f"采集完成：原始候选 {before} 条，事件去重后 {len(collected)} 条。")
     return collected
 
 
@@ -529,26 +542,35 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         return "截至本次采集，暂未检索到符合时间范围的新增市场动态。"
     if not GEMINI_KEY:
         return "未配置 GEMINI_API_KEY，以下为新闻原始列表，暂无AI综述。"
-
+    items = deduplicate_news(items, threshold=0.55)
     news_text = "\n".join(
         f"{i}. [{n['分类']}] {n['标题']}；来源：{n['来源']}；"
         f"发布时间：{n['发布时间']}；链接：{n['链接']}"
         for i, n in enumerate(items, 1)
     )
     prompt = f"""
-你是中国航空公司驻柬埔寨市场分析人员。请根据以下新闻，撰写简练精干的市场动态综述。
+你是中国国际航空驻柬埔寨金边营业部的市场情报分析人员。根据新闻撰写可执行的市场日报。
 报告日期：{TODAY}（柬埔寨时间）。
-严格格式与篇幅要求：
-1. 不要输出“报告日期”“报告人”“柬埔寨航空与市场动态日报”等标题落款，直接从正文第一部分开始。
-2. 四个部分的一级小标题必须加粗，严格按以下格式书写：
+
+要求：只依据新闻事实，不得编造航班、票价、客座率、市场份额、代理人销量或政策；信息不足写“公开信息暂未披露/需进一步核实”。同一事件只分析一次，区分事实、趋势判断和业务推断。重点关注KTI—PEK/SZX、中国主要城市直飞，以及韩国/新加坡/泰国/越南中转。竞争航司覆盖柬埔寨航空/柬国航、东航、南航、深航、越航、泰航、亚洲航空、韩国航司；无新增新闻须明确写“本日未检索到明确新增动态”。中文输出约700—1000字，标题加粗，正文不用项目符号。
+
 **一、柬埔寨宏观经济与政策**
+概括GDP、贸易、投资、汇率、关税、就业、旅游政策等变化，分析其对商务客源、旅游客源、货运需求及成本的可能影响；无相关信息时说明监测空白。
+
 **二、柬埔寨民航与机场**
-**三、行业动态（航司、代理人与旅行社）**
-**四、对金边航线市场的影响**
-3. 正文内严禁使用其他 Markdown 符号（严禁出现 ###、*、- 等符号），每部分提炼最多 2 个核心要点，用【】标注要点标题（如【中柬经贸】【吞吐与客流】【航线与机场】【市场影响】）。
-4. 【核心去重铁律】：同一新闻事件若被多家或中英双语媒体重复报道（例如多家媒体同时报道德崇机场获奖或同一航线复航），必须合并为同一个【】要点，整合各家核心数据写成一段话，严禁拆分成两条重复输出。若去重后某部分独立事件不足2条，按实际数量输出即可，宁缺毋滥，绝不为了凑数而重复。
-5. 重点关注机场吞吐量、国际游客/出入境数据、美国对柬政策、德崇机场、IATA代理风险及包机动态；过滤无关杂讯。第四部分直接给出对金边航线客运/货运的业务影响判断，不重复前文数据。
-6. 只依据所给新闻，不得编造事实、数据、航班或政策；信息不足时注明“需进一步核实”。中文输出，严格控制在 450—550 字之间。
+关注德崇机场、暹粒及西港机场、机场吞吐量、客流、航权、航线网络及监管政策。
+
+**三、航司、代理人与旅行社竞争监测**
+按上述航司归纳航线、班次、运力、公开票价信息及销售合作变化；特别识别KTI—PEK/SZX、中国主要城市直飞，以及经首尔/新加坡/曼谷/河内/胡志明中转的竞争。总结代理人、旅行社、团队游、包机及渠道变化。明确已核实动态与未检索到的信息。
+
+**四、对金边航线经营影响**
+分别分析客运、货运、收益、竞争、市场机会、风险六个维度。每项尽量写清“新闻事实—市场判断—对国航影响”。客运关注客源规模、商务/旅游结构、单向客流及中转流向；货运关注成衣纺织、电子及高价值货物、出口市场与关税风险；收益关注票价竞争、舱位供给、客座率及收益压力，但不得编造数值；竞争关注直飞和区域中转；机会关注新增航线、旅游活动、商务投资、团队及联运；风险关注地缘政治、治安、关税、季节性、代理人信用及运力过剩。无依据的维度注明需进一步核实。
+
+**五、次日及近期行动建议**
+必须给出具体动作，覆盖销售、渠道、客源、货运、客户拜访、协同工作。销售方面跟进重点客户、重点航班日期及团队需求；渠道方面拜访核心代理人、沟通票价与团队政策、核查出票表现；客源方面开发商务客户、在柬中资企业、旅游团、留学生及探亲客源；货运方面拜访重点货代，摸排成衣/电子/高价值货源并跟踪出口政策；客户拜访列出对象类型、拜访目的和预期产出，不得编造客户名称；协同方面与国航相关部门、深航、机场、地服、货站及旅行社共享信息、明确跟进责任。按“立即执行/本周推进/持续监测”提出动作；无法由新闻触发的标注为常规建议。
+
+**六、竞争与宏观监测缺口**
+列明公开新闻无法确认的实时票价、GDS库存、航班销售、代理人出票量、货运价格等数据，并建议通过GDS/订座系统、航司官网、代理人访谈和货代拜访补齐。不得把新闻检索结果描述为实时库存或实时票价。
 
 新闻列表：
 {news_text}
@@ -587,6 +609,7 @@ def render_report_html(
         "中文媒体头条",
         "经济贸易旅游",
         "民航行业动态",
+        "竞争对手监测",
     ]
 
     html_items = []
@@ -604,8 +627,14 @@ def render_report_html(
                 title_html = f'<a href="{link}" target="_blank" rel="noopener">{title}</a>'
             else:
                 title_html = title
+            extra_sources = news.get("其他来源", [])
+            extra_html = ""
+            if extra_sources:
+                extra_html = f"<small>合并其他报道：{len(extra_sources)} 条（" + "；".join(
+                    html.escape(s.get("来源", "未知来源")) for s in extra_sources[:5]
+                ) + ("等" if len(extra_sources) > 5 else "") + "）</small>"
             html_items.append(
-                f"<li>{title_html}<small>　{source}　{pub}</small></li>"
+                f"<li>{title_html}<small>　{source}　{pub}</small>{extra_html}</li>"
             )
         html_items.append("</ul>")
 
@@ -661,6 +690,7 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
         "中文媒体头条",
         "经济贸易旅游",
         "民航行业动态",
+        "竞争对手监测",
     ]
 
     run_stamp = NOW_KH.strftime("%Y-%m-%d_%H%M")
@@ -674,6 +704,17 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
         "timezone": "Asia/Phnom_Penh",
         "count": len(items),
         "analysis": analysis,
+        "monitoring_scope": [
+            "柬埔寨航空/柬国航", "东航", "南航", "深航", "越航", "泰航",
+            "亚洲航空", "韩国航司", "代理人及旅行社",
+            "KTI-PEK/SZX", "金边至中国主要城市直飞",
+            "韩国/新加坡/泰国/越南中转",
+            "GDP、贸易、投资、汇率、关税、就业、旅游政策"
+        ],
+        "data_limitations": [
+            "公开新闻监测不等于实时GDS库存、实时票价或代理人出票数据",
+            "未检索到公开报道不代表航司没有调整"
+        ],
         "news": items,
     }
     serialized = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -706,6 +747,9 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
                 p.add_run(f"（{news['来源']}，{news['发布时间']}）")
                 if news["链接"]:
                     p.add_run(f"\n{news['链接']}")
+                for extra in news.get("其他来源", []):
+                    if extra.get("链接"):
+                        p.add_run(f"\n合并来源：{extra.get('来源', '未知来源')} {extra['链接']}")
     docx_path = REPORTS_DIR / f"柬埔寨每日动态_{TODAY}.docx"
     doc.save(docx_path)
 
@@ -749,14 +793,13 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
 def build() -> None:
     news = collect_news()
     news = translate_titles_to_zh(news)
-    # 在英文标题全部转为中文后，统一执行跨语言事件去重，确保AI综述和网页列表均不重复
-    news = deduplicate_news(news, threshold=0.55)
+    news = deduplicate_news(news)
     analysis = make_analysis(news)
     save_reports(news, analysis)
     log("BUILD_SUCCESS")
 
-
 def notify() -> None:
+    # 1. 去掉了对 WX_OPENID 的强制检查
     if not all([WX_APPID, WX_APPSECRET, WX_TEMPLATE_ID]):
         raise RuntimeError(
             "缺少微信测试号配置参数，请检查 GitHub Secrets 中的"
@@ -812,6 +855,7 @@ def notify() -> None:
     if not access_token:
         raise RuntimeError(f"获取微信 access_token 失败：{token_res}")
 
+    # 2. 自动获取所有已关注用户的 OpenID 列表
     users_res = requests.get(
         f"{wx_base}/cgi-bin/user/get",
         params={"access_token": access_token},
@@ -827,6 +871,7 @@ def notify() -> None:
 
     log(f"检测到 {len(openids)} 位关注用户，开始逐一发送卡片...")
 
+    # 3. 遍历所有关注用户发送模板消息
     success_count = 0
     for openid in openids:
         payload = {
@@ -857,6 +902,85 @@ def notify() -> None:
     if success_count == 0:
         raise RuntimeError("所有关注用户均推送失败，请检查上述日志。")
     log(f"微信测试号批量推送完成：成功 {success_count}/{len(openids)} 人，日期={report_date}，独立链接={target_url}")
+        
+def _normalise_title(title: str) -> str:
+    value = (title or "").lower().strip()
+    value = re.sub(r"\s*[-|｜]\s*[^-|｜]{1,30}$", "", value)
+    value = re.sub(r"(最新消息|最新报道|独家|视频|图集|快讯|消息|报道)$", "", value)
+    return re.sub(r"[\W_]+", "", value, flags=re.UNICODE)
+
+
+def _event_fingerprint(title: str) -> str:
+    """针对跨语言、不同措辞但属于同一事件的标题建立事件指纹。"""
+    t = (title or "").lower()
+    # 凡尔赛奖事件必须同时命中机场实体和奖项词，避免把所有德崇机场新闻误合并。
+    airport_entity = any(x in t for x in ["德崇", "techo international airport", "techo airport"])
+    award_terms = any(x in t for x in ["凡尔赛", "versailles", "全球最美机场", "world's most beautiful airport"])
+    if airport_entity and award_terms:
+        return "techo_versailles_award"
+
+    if any(x in t for x in ["电诈窝点", "诈骗园区", "scam compounds", "cyber scam", "online scam"]):
+        return "scam_crackdown"
+    if any(x in t for x in ["机场启用", "机场开通", "airport opens", "airport opening"]):
+        return "airport_opening"
+    return ""
+
+
+def _title_similarity(a: str, b: str) -> float:
+    aa, bb = _normalise_title(a), _normalise_title(b)
+    if not aa or not bb:
+        return 0.0
+    seq = SequenceMatcher(None, aa, bb).ratio()
+    aset = {aa[i:i+2] for i in range(max(1, len(aa)-1))}
+    bset = {bb[i:i+2] for i in range(max(1, len(bb)-1))}
+    jac = len(aset & bset) / max(1, len(aset | bset))
+    return max(seq, jac)
+
+
+def deduplicate_news(news_list, threshold=0.62):
+    """
+    按URL、标准化标题、标题相似度及事件指纹去重。
+    同一事件保留一条主新闻，并在“其他来源”中保留重复报道来源。
+    """
+    unique_news = []
+    url_seen = set()
+    for raw in news_list:
+        item = dict(raw) if isinstance(raw, dict) else {"标题": str(raw)}
+        title = item.get("标题", "").strip()
+        if not title:
+            continue
+        url = (item.get("链接") or "").strip()
+        canonical_url = re.sub(r"([?&])(utm_[^=&]+|ocid|ved|usg)=[^&]*", "", url).rstrip("?&")
+        if canonical_url and canonical_url in url_seen:
+            continue
+
+        duplicate = None
+        fingerprint = _event_fingerprint(title)
+        for existing in unique_news:
+            old_fp = _event_fingerprint(existing.get("标题", ""))
+            if (fingerprint and old_fp and fingerprint == old_fp) or (
+                _title_similarity(title, existing.get("标题", "")) >= threshold
+            ):
+                duplicate = existing
+                break
+
+        if duplicate is not None:
+            sources = duplicate.setdefault("其他来源", [])
+            record = {
+                "来源": item.get("来源", "未知来源"),
+                "发布时间": item.get("发布时间", ""),
+                "链接": url,
+                "标题": title,
+            }
+            if record not in sources and (not url or not any(x.get("链接") == url for x in sources)):
+                sources.append(record)
+        else:
+            item.setdefault("其他来源", [])
+            unique_news.append(item)
+
+        if canonical_url:
+            url_seen.add(canonical_url)
+    return unique_news
 
 
 def main() -> int:
