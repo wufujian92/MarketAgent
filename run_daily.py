@@ -131,9 +131,9 @@ def classify_news(title: str, default_category: str) -> str:
     if any(kw in lower for kw in INDUSTRY_REQUIRED_KEYWORDS):
         # 只要明确涉及民航、机场、航司、C909、吞吐量、代理、包机，强制归入民航行业动态
         aviation_strong = [
-            "c909","c919", "arj21", "机场", "民航", "航空", "航司", "航班", "航线",
+            "c909", "arj21", "机场", "民航", "航空", "航司", "航班", "航线",
             "复航", "增班", "包机", "首航", "客机", "吞吐量", "客流量", "起降",
-            "架次", "德崇", "iata", "cata", "ssca", "代理人", "旅行社",
+            "架次", "德崇国际机场", "德崇机场", "iata", "cata", "ssca", "代理人", "旅行社",
             "airport", "aviation", "airline", "flight", "route", "throughput",
             "air cambodia", "cambodia airways", "sky angkor", "lanmei",
         ]
@@ -412,29 +412,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
-        # ================= 👇 新增以下两段：曲线采集 Facebook 公开动态及本地商业媒体 👇 =================
-        # 3E: Facebook 英文公开专页（CATA旅行社协会、本地航司、包机、票务代理、IATA）
-        {
-            "category": "民航行业动态",
-            "url": build_feed_url(
-                'site:facebook.com ("Cambodia" OR "Phnom Penh" OR "Siem Reap") '
-                '("CATA" OR "travel agency" OR "travel agent" OR "charter flight" OR '
-                '"Air Cambodia" OR "Cambodia Airways" OR "Sky Angkor" OR "Lanmei" OR '
-                '"IATA" OR "BSP" OR "ticketing" OR "tour operator") when:3d'
-            ),
-            "limit": 10,
-        },
-        # 3F: Facebook 中文公开专页及本地商业媒体（柬埔寨旅行社、机票代理、包机、地接社）
-        {
-            "category": "民航行业动态",
-            "url": build_feed_url(
-                '(site:facebook.com OR site:cambodiainvestmentreview.com OR site:b2b-cambodia.com) '
-                '("柬埔寨" OR "金边" OR "暹粒" OR "西港") '
-                '("旅行社" OR "地接" OR "包机" OR "机票代理" OR "票务" OR "航线" OR "CATA" OR "旅游业") when:3d',
-                "zh-CN",
-            ),
-            "limit": 10,
-        },
+   
     ]
 
 
