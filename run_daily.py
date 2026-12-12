@@ -17,12 +17,13 @@ import sys
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import requests
-from difflib import SequenceMatcher
+
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
 
@@ -85,7 +86,7 @@ NOISE_KEYWORDS = [
 RELEVANCE_KEYWORDS = [
     "cambodia", "phnom penh", "siem reap", "sihanoukville", "techo",
     "angkor", "ssca", "air cambodia", "cambodia airways", "sky angkor",
-    "lanmei", "khmer", "pnh", "sai", "kos", "kti", "c909", "c919","arj21",
+    "lanmei", "khmer", "pnh", "sai", "kos", "kti", "c909", "c919", "arj21",
     "柬埔寨", "金边", "暹粒", "西港", "西哈努克", "德崇", "吴哥",
     "柬航", "柬国航", "天空吴哥", "澜湄", "中柬", "柬中", "柬华", "高棉",
     "中柬航线", "柬中航线",
@@ -129,7 +130,6 @@ def classify_news(title: str, default_category: str) -> str:
     """根据标题内容自动纠正归类，确保C909/航司/机场/代理等精准归入民航行业动态"""
     lower = title.lower()
     if any(kw in lower for kw in INDUSTRY_REQUIRED_KEYWORDS):
-        # 只要明确涉及民航、机场、航司、C909、吞吐量、代理、包机，强制归入民航行业动态
         aviation_strong = [
             "c909", "arj21", "机场", "民航", "航空", "航司", "航班", "航线",
             "复航", "增班", "包机", "首航", "客机", "吞吐量", "客流量", "起降",
@@ -207,13 +207,67 @@ def has_chinese(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
 
 
+def deduplicate_news(news_list: list[dict[str, str]], threshold: float = 0.55) -> list[dict[str, str]]:
+    """双重去重：核心事件跨语言指纹 + 标题字面相似度过滤（确保网页列表与AI综述均无重复报道）"""
+    unique_news: list[dict[str, str]] = []
+    seen_events: set[str] = set()
+
+    for item in news_list:
+        title = item.get("标题", "").strip() if isinstance(item, dict) else str(item).strip()
+        if not title:
+            continue
+
+        # 1. 清洗常见前缀（如 "视频 | "、"快讯 | "）及尾巴（如 "--国际"）
+        clean_title = re.sub(r"^(视频\s*\|\s*|快讯\s*\|\s*|图集\s*\|\s*)", "", title)
+        clean_title = re.sub(r"--[^\s]+$", "", clean_title).strip()
+        lower_title = clean_title.lower()
+
+        # 2. 识别跨语言/多角度同事件指纹
+        event_key = None
+        if "德崇" in clean_title and any(
+            k in lower_title for k in ["奖", "最美", "versailles", "凡尔赛", "名录"]
+        ):
+            event_key = "德崇机场获奖"
+        elif "公安部" in clean_title and "电诈" in clean_title and "踏勘" in clean_title:
+            event_key = "中柬公安踏勘电诈园区"
+        elif "公安部" in clean_title and "电诈" in clean_title and "380" in clean_title:
+            event_key = "中柬警方铲除380电诈窝点"
+        elif "乌兹别克斯坦" in clean_title and any(k in clean_title for k in ["28班", "航权", "协议", "航班"]):
+            event_key = "柬乌达成28班航权协议"
+        elif "海口" in clean_title and "金边" in clean_title and any(k in clean_title for k in ["开通", "首航", "新航线"]):
+            event_key = "海口金边航线开通"
+
+        if event_key:
+            if event_key in seen_events:
+                continue
+            seen_events.add(event_key)
+
+        # 3. 常规字面相似度过滤（去掉标点与空格后比对，精度更高）
+        norm_current = re.sub(r"[\W_]+", "", lower_title)
+        is_duplicate = False
+        for existing in unique_news:
+            existing_title = existing.get("标题", "").strip() if isinstance(existing, dict) else str(existing).strip()
+            existing_clean = re.sub(r"^(视频\s*\|\s*|快讯\s*\|\s*|图集\s*\|\s*)", "", existing_title)
+            existing_clean = re.sub(r"--[^\s]+$", "", existing_clean).strip()
+            norm_existing = re.sub(r"[\W_]+", "", existing_clean.lower())
+
+            if SequenceMatcher(None, norm_current, norm_existing).ratio() >= threshold:
+                is_duplicate = True
+                break
+
+        if not is_duplicate:
+            unique_news.append(item)
+
+    log(f"新闻去重完成：原始 {len(news_list)} 条 -> 去重后保留 {len(unique_news)} 条。")
+    return unique_news
+
+
 def clean_markdown_symbols(text: str) -> str:
     """清理多余Markdown符号，但保留一、二、三、四标题的加粗"""
     lines = []
     for line in text.splitlines():
         cleaned = re.sub(r"^#{1,6}\s*", "", line)
         cleaned = re.sub(r"^\s*[\*\-]\s+", "", cleaned)
-        # 去掉正文里的 **，随后统一给 一、二、三、四 标题加上 **
         cleaned = cleaned.replace("**", "").strip()
         if re.match(r"^[一二三四]、", cleaned):
             cleaned = f"**{cleaned}**"
@@ -306,7 +360,6 @@ def build_feed_url(query: str, language: str = "en-US") -> str:
 
 
 def get_feed_configs() -> list[dict[str, Any]]:
-    # 严格保持“中文媒体头条”、“经济贸易旅游”、“民航行业动态”三大固定板块
     return [
         # ================= 1. 中文媒体头条（柬埔寨本地华文媒体） =================
         {
@@ -341,7 +394,6 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 12,
         },
-        # 2B: 专门检索柬埔寨国际游客、出入境人数、旅游部统计及美国对柬政策（中英文双路）
         {
             "category": "经济贸易旅游",
             "url": build_feed_url(
@@ -353,7 +405,6 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
-        # 2C: 国内主流央媒与财经媒体（新华网、中新网、人民网、澎湃、界面、一财等）定向采集
         {
             "category": "经济贸易旅游",
             "url": build_feed_url(
@@ -366,7 +417,6 @@ def get_feed_configs() -> list[dict[str, Any]]:
         },
 
         # ================= 3. 民航行业动态（吞吐量统计 + 德崇机场 + 航司 + IATA代理风险 + 包机） =================
-        # 3A: 英文民航、德崇机场、SSCA吞吐量统计及IATA代理风险监控
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -378,7 +428,6 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 14,
         },
-        # 3B: 中文专项检索：机场吞吐量、客流量、起降架次、出入境、德崇机场、民航局统计
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -389,7 +438,6 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 12,
         },
-        # 3C: 国内民航垂直媒体 + 国内主要航司（国航/南航/东航/厦航/春秋/深航/川航）动态
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -401,7 +449,6 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
-                # 3D: 机票代理人（IATA/CATA风险）及国内搜狐/网易/百家号旅行社包机动态
         {
             "category": "民航行业动态",
             "url": build_feed_url(
@@ -412,9 +459,7 @@ def get_feed_configs() -> list[dict[str, Any]]:
             ),
             "limit": 10,
         },
-   
     ]
-
 
 
 def collect_news() -> list[dict[str, str]]:
@@ -484,7 +529,7 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         return "截至本次采集，暂未检索到符合时间范围的新增市场动态。"
     if not GEMINI_KEY:
         return "未配置 GEMINI_API_KEY，以下为新闻原始列表，暂无AI综述。"
-    items = deduplicate_news(items, threshold=0.55)
+
     news_text = "\n".join(
         f"{i}. [{n['分类']}] {n['标题']}；来源：{n['来源']}；"
         f"发布时间：{n['发布时间']}；链接：{n['链接']}"
@@ -704,12 +749,14 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
 def build() -> None:
     news = collect_news()
     news = translate_titles_to_zh(news)
+    # 在英文标题全部转为中文后，统一执行跨语言事件去重，确保AI综述和网页列表均不重复
+    news = deduplicate_news(news, threshold=0.55)
     analysis = make_analysis(news)
     save_reports(news, analysis)
     log("BUILD_SUCCESS")
 
+
 def notify() -> None:
-    # 1. 去掉了对 WX_OPENID 的强制检查
     if not all([WX_APPID, WX_APPSECRET, WX_TEMPLATE_ID]):
         raise RuntimeError(
             "缺少微信测试号配置参数，请检查 GitHub Secrets 中的"
@@ -765,7 +812,6 @@ def notify() -> None:
     if not access_token:
         raise RuntimeError(f"获取微信 access_token 失败：{token_res}")
 
-    # 2. 自动获取所有已关注用户的 OpenID 列表
     users_res = requests.get(
         f"{wx_base}/cgi-bin/user/get",
         params={"access_token": access_token},
@@ -781,7 +827,6 @@ def notify() -> None:
 
     log(f"检测到 {len(openids)} 位关注用户，开始逐一发送卡片...")
 
-    # 3. 遍历所有关注用户发送模板消息
     success_count = 0
     for openid in openids:
         payload = {
@@ -812,27 +857,6 @@ def notify() -> None:
     if success_count == 0:
         raise RuntimeError("所有关注用户均推送失败，请检查上述日志。")
     log(f"微信测试号批量推送完成：成功 {success_count}/{len(openids)} 人，日期={report_date}，独立链接={target_url}")
-        
-def deduplicate_news(news_list, threshold=0.55):
-    """过滤标题高度相似的重复新闻"""
-    unique_news = []
-    for item in news_list:
-        # 这里的键名必须和您的代码一致，用中文 '标题'
-        title = item.get('标题', '').strip() if isinstance(item, dict) else str(item).strip()
-        if not title:
-            continue
-            
-        is_duplicate = False
-        for existing in unique_news:
-            existing_title = existing.get('标题', '').strip() if isinstance(existing, dict) else str(existing).strip()
-            if SequenceMatcher(None, title, existing_title).ratio() >= threshold:
-                is_duplicate = True
-                break
-                
-        if not is_duplicate:
-            unique_news.append(item)
-            
-    return unique_news
 
 
 def main() -> int:
