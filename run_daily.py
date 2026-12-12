@@ -484,7 +484,7 @@ def make_analysis(items: list[dict[str, str]]) -> str:
         return "截至本次采集，暂未检索到符合时间范围的新增市场动态。"
     if not GEMINI_KEY:
         return "未配置 GEMINI_API_KEY，以下为新闻原始列表，暂无AI综述。"
-
+    items = deduplicate_news(items, threshold=0.55)
     news_text = "\n".join(
         f"{i}. [{n['分类']}] {n['标题']}；来源：{n['来源']}；"
         f"发布时间：{n['发布时间']}；链接：{n['链接']}"
@@ -817,13 +817,14 @@ def deduplicate_news(news_list, threshold=0.55):
     """过滤标题高度相似的重复新闻"""
     unique_news = []
     for item in news_list:
-        title = item.get('title', '').strip() if isinstance(item, dict) else str(item).strip()
+        # 这里的键名必须和您的代码一致，用中文 '标题'
+        title = item.get('标题', '').strip() if isinstance(item, dict) else str(item).strip()
         if not title:
             continue
             
         is_duplicate = False
         for existing in unique_news:
-            existing_title = existing.get('title', '').strip() if isinstance(existing, dict) else str(existing).strip()
+            existing_title = existing.get('标题', '').strip() if isinstance(existing, dict) else str(existing).strip()
             if SequenceMatcher(None, title, existing_title).ratio() >= threshold:
                 is_duplicate = True
                 break
@@ -832,6 +833,7 @@ def deduplicate_news(news_list, threshold=0.55):
             unique_news.append(item)
             
     return unique_news
+
 
 def main() -> int:
     if len(sys.argv) != 2 or sys.argv[1] not in {"build", "notify", "all"}:
