@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
-
+from difflib import SequenceMatcher
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
 
@@ -813,7 +813,25 @@ def notify() -> None:
         raise RuntimeError("所有关注用户均推送失败，请检查上述日志。")
     log(f"微信测试号批量推送完成：成功 {success_count}/{len(openids)} 人，日期={report_date}，独立链接={target_url}")
         
-
+def deduplicate_news(news_list, threshold=0.55):
+    """过滤标题高度相似的重复新闻"""
+    unique_news = []
+    for item in news_list:
+        title = item.get('title', '').strip() if isinstance(item, dict) else str(item).strip()
+        if not title:
+            continue
+            
+        is_duplicate = False
+        for existing in unique_news:
+            existing_title = existing.get('title', '').strip() if isinstance(existing, dict) else str(existing).strip()
+            if SequenceMatcher(None, title, existing_title).ratio() >= threshold:
+                is_duplicate = True
+                break
+                
+        if not is_duplicate:
+            unique_news.append(item)
+            
+    return unique_news
 
 def main() -> int:
     if len(sys.argv) != 2 or sys.argv[1] not in {"build", "notify", "all"}:
