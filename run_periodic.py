@@ -2,11 +2,12 @@
 """
 MarketAgent - 柬埔寨航空及市场周报 / 月报独立引擎（第一阶段）
 Commands:
-  python run_periodic.py build              # 生成本周周报（若为本月最后一个周三则同步生成月报）
-  python run_periodic.py notify             # 推送本周周报（若为本月最后一个周三则分两张卡片推送周报+月报）
-  python run_periodic.py all                # 生成并立即推送
-  python run_periodic.py build --force-month  # 强制同时生成周报与月报（用于非月末周三的测试）
-  python run_periodic.py notify --force       # 忽略当日已推送记录，强制重新发送微信卡片
+  python run_periodic.py build                  # 生成本周周报（若为本月最后一个周三则同步生成月报）
+  python run_periodic.py notify                 # 推送本周周报（若为本月最后一个周三则分两张卡片推送周报+月报）
+  python run_periodic.py all                    # 生成并立即推送
+  python run_periodic.py build --force-month    # 强制同时生成周报与月报（用于非月末周三的测试）
+  python run_periodic.py build --date 2026-12-30  # 模拟指定日期运行（测试专用）
+  python run_periodic.py notify --force         # 忽略当日已推送记录，强制重新发送微信卡片
 """
 
 from __future__ import annotations
@@ -50,8 +51,6 @@ PERIODIC_FILES_DIR.mkdir(exist_ok=True)
 
 KH_TZ = timezone(timedelta(hours=7))
 NOW_KH = datetime.now(KH_TZ)
-TODAY_DATE = NOW_KH.date()
-TODAY_STR = TODAY_DATE.strftime("%Y-%m-%d")
 
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 WX_APPID = os.getenv("WX_APPID", "").strip()
@@ -73,8 +72,20 @@ CATEGORIES_ORDER = [
     "竞争对手监测",
 ]
 
+
 def log(message: str) -> None:
     print(message, flush=True)
+
+
+def parse_target_date(argv: list[str]) -> date:
+    """支持通过 --date YYYY-MM-DD 传入模拟日期，默认返回柬埔寨当前日期"""
+    for i, arg in enumerate(argv):
+        if arg == "--date" and i + 1 < len(argv):
+            return datetime.strptime(argv[i + 1].strip(), "%Y-%m-%d").date()
+        if arg.startswith("--date="):
+            return datetime.strptime(arg.split("=", 1)[1].strip(), "%Y-%m-%d").date()
+    return NOW_KH.date()
+
 
 def is_last_wednesday_of_month(target_date: date) -> bool:
     """判断 target_date 是否为当月最后一个周三（weekday() == 2 表示周三）"""
@@ -82,6 +93,7 @@ def is_last_wednesday_of_month(target_date: date) -> bool:
         return False
     days_in_month = calendar.monthrange(target_date.year, target_date.month)[1]
     return (target_date.day + 7) > days_in_month
+
 
 def get_period_ranges(target_date: date) -> dict[str, tuple[date, date]]:
     """
@@ -97,10 +109,12 @@ def get_period_ranges(target_date: date) -> dict[str, tuple[date, date]]:
         "monthly": (monthly_start, end_date),
     }
 
+
 def _normalise_title(title: str) -> str:
     value = (title or "").lower().strip()
     value = re.sub(r"\s*[-|｜]\s*[^-|｜]{1,30}$", "", value)
     return re.sub(r"[\W_]+", "", value, flags=re.UNICODE)
+
 
 def _title_similarity(a: str, b: str) -> float:
     aa, bb = _normalise_title(a), _normalise_title(b)
@@ -108,11 +122,13 @@ def _title_similarity(a: str, b: str) -> float:
         return 0.0
     return SequenceMatcher(None, aa, bb).ratio()
 
+
 def canonicalize_url(url: str) -> str:
     clean = (url or "").strip()
     if not clean:
         return ""
     return re.sub(r"([?&])(utm_[^=&]+|ocid|ved|usg|hl|gl|ceid)=[^&]*", "", clean).rstrip("?&")
+
 
 def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, Any]:
     """
@@ -154,7 +170,6 @@ def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, 
         curr += timedelta(days=1)
 
     merged_items: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
     for item in raw_items:
         title = str(item.get("标题", "")).strip()
         if not title:
@@ -187,8 +202,6 @@ def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, 
                     media_list.append(ex["来源"])
             new_entry["关联媒体"] = media_list
             merged_items.append(new_entry)
-            if c_url:
-                seen_urls.add(c_url)
 
     merged_items.sort(key=lambda x: (x["报道热度"], x.get("发布时间", "")), reverse=True)
     category_counts = Counter(item.get("分类", "未分类") for item in merged_items)
@@ -207,6 +220,7 @@ def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, 
         "daily_snapshots": daily_snapshots,
         "items": merged_items,
     }
+
 
 def gemini_generate(prompt: str, timeout: int = 75) -> str:
     if not GEMINI_KEY:
@@ -252,6 +266,7 @@ def gemini_generate(prompt: str, timeout: int = 75) -> str:
 
     raise RuntimeError(last_err or "所有 Gemini 备选模型均调用失败")
 
+
 def clean_markdown_symbols(text: str) -> str:
     lines = []
     for line in (text or "").splitlines():
@@ -259,6 +274,7 @@ def clean_markdown_symbols(text: str) -> str:
         line = re.sub(r"^(\s*\d+[\.、]\s*)(?:\*\*)?建议[：:]\s*(?:\*\*)?", r"\1", line)
         lines.append(line)
     return "\n".join(lines).strip()
+
 
 def generate_periodic_analysis(report_type: str, agg: dict[str, Any]) -> str:
     """基于历史汇总数据生成周报或阶段性月报 AI 综合研判"""
@@ -328,9 +344,11 @@ def generate_periodic_analysis(report_type: str, agg: dict[str, Any]) -> str:
         log(f"[警告] Gemini {report_type} 分析失败：{safe_err}")
         return "AI综合研判暂不可用，请查阅下方数据统计与新闻明细。"
 
+
 def _set_cell_background(cell, hex_color: str) -> None:
     shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{hex_color}"/>')
     cell._tc.get_or_add_tcPr().append(shading)
+
 
 def _set_cell_margins(cell, top=100, bottom=100, left=140, right=140) -> None:
     tcPr = cell._tc.get_or_add_tcPr()
@@ -341,6 +359,7 @@ def _set_cell_margins(cell, top=100, bottom=100, left=140, right=140) -> None:
         node.set(qn("w:type"), "dxa")
         tcMar.append(node)
     tcPr.append(tcMar)
+
 
 def export_periodic_word(
     report_type: str,
@@ -479,6 +498,7 @@ def export_periodic_word(
 
     doc.save(output_path)
 
+
 def export_periodic_excel(
     report_type: str,
     title: str,
@@ -588,10 +608,12 @@ def export_periodic_excel(
 
     wb.save(output_path)
 
+
 def format_analysis_html(analysis: str) -> str:
     escaped = html.escape(analysis)
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
     return escaped.replace("\n", "<br>")
+
 
 def render_periodic_html(
     report_type: str,
@@ -677,6 +699,7 @@ footer{{margin-top:36px;color:#888;font-size:12px}}
 </body>
 </html>"""
 
+
 def update_periodic_index_html() -> None:
     """生成 docs/periodic/index.html 汇总所有周报与月报入口"""
     pages = sorted(PERIODIC_DOCS_DIR.glob("*.html"), reverse=True)
@@ -714,9 +737,13 @@ li{{margin:8px 0}} a{{color:#145da0;text-decoration:none}}
 </html>"""
     (PERIODIC_DOCS_DIR / "index.html").write_text(index_html, encoding="utf-8")
 
-def build_single_periodic(report_type: str, start_date: date, end_date: date) -> dict[str, Any]:
+
+def build_single_periodic(
+    report_type: str, start_date: date, end_date: date, target_date: date
+) -> dict[str, Any]:
+    target_str = target_date.strftime("%Y-%m-%d")
     is_monthly = report_type == "monthly"
-    tag = end_date.strftime("%Y-%m") if is_monthly else TODAY_STR
+    tag = end_date.strftime("%Y-%m") if is_monthly else target_str
     title = (
         f"柬埔寨航空与市场阶段性月报（{start_date.strftime('%Y-%m-%d')} 至 {end_date.strftime('%Y-%m-%d')}）"
         if is_monthly
@@ -750,7 +777,7 @@ def build_single_periodic(report_type: str, start_date: date, end_date: date) ->
         "report_type": report_type,
         "tag": tag,
         "title": title,
-        "generated_date": TODAY_STR,
+        "generated_date": target_str,
         "generated_at": NOW_KH.isoformat(),
         "timezone": "Asia/Phnom_Penh",
         "html_path": f"periodic/{html_filename}",
@@ -774,23 +801,25 @@ def build_single_periodic(report_type: str, start_date: date, end_date: date) ->
     log(f"已完成 {report_type} 报告生成：{html_filename} / {docx_filename} / {xlsx_filename}")
     return payload
 
-def build(force_month: bool = False) -> None:
-    ranges = get_period_ranges(TODAY_DATE)
-    include_monthly = force_month or is_last_wednesday_of_month(TODAY_DATE)
+
+def build(target_date: date, force_month: bool = False) -> None:
+    target_str = target_date.strftime("%Y-%m-%d")
+    ranges = get_period_ranges(target_date)
+    include_monthly = force_month or is_last_wednesday_of_month(target_date)
 
     generated: list[dict[str, Any]] = []
     w_start, w_end = ranges["weekly"]
-    generated.append(build_single_periodic("weekly", w_start, w_end))
+    generated.append(build_single_periodic("weekly", w_start, w_end, target_date))
 
     if include_monthly:
         log("检测到当前为本月最后一个周三（或已指定强制月报），同步生成当月阶段性月报...")
         m_start, m_end = ranges["monthly"]
-        generated.append(build_single_periodic("monthly", m_start, m_end))
+        generated.append(build_single_periodic("monthly", m_start, m_end, target_date))
 
     update_periodic_index_html()
 
     manifest = {
-        "date": TODAY_STR,
+        "date": target_str,
         "is_last_wednesday": include_monthly,
         "reports": generated,
     }
@@ -798,6 +827,7 @@ def build(force_month: bool = False) -> None:
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     log("PERIODIC_BUILD_SUCCESS")
+
 
 def _load_push_log() -> dict[str, Any]:
     if PUSH_LOG_PATH.exists():
@@ -807,8 +837,10 @@ def _load_push_log() -> dict[str, Any]:
             return {}
     return {}
 
+
 def _save_push_log(data: dict[str, Any]) -> None:
     PUSH_LOG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
 
 def send_wechat_card(date_label: str, content_text: str, target_url: str) -> None:
     if not all([WX_APPID, WX_APPSECRET, WX_TEMPLATE_ID]):
@@ -874,15 +906,17 @@ def send_wechat_card(date_label: str, content_text: str, target_url: str) -> Non
         raise RuntimeError("所有关注用户均推送失败，请检查日志。")
     log(f"卡片推送完成：成功 {success_count}/{len(openids)} 人 -> {target_url}")
 
-def notify(force: bool = False) -> None:
+
+def notify(target_date: date, force: bool = False) -> None:
+    target_str = target_date.strftime("%Y-%m-%d")
     manifest_path = REPORTS_DIR / "latest_periodic.json"
     if not manifest_path.exists():
         raise FileNotFoundError("找不到 reports/latest_periodic.json，请先运行 build。")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("date") != TODAY_STR:
+    if manifest.get("date") != target_str:
         raise RuntimeError(
-            f"latest_periodic.json 日期为 {manifest.get('date')}，与今日 {TODAY_STR} 不符，已中止推送。"
+            f"latest_periodic.json 日期为 {manifest.get('date')}，与目标日期 {target_str} 不符，已中止推送。"
         )
 
     push_log = _load_push_log()
@@ -890,9 +924,9 @@ def notify(force: bool = False) -> None:
 
     for rep in manifest.get("reports", []):
         r_type = rep["report_type"]
-        push_key = f"{TODAY_STR}_{r_type}"
+        push_key = f"{target_str}_{r_type}"
         if not force and push_log.get(push_key):
-            log(f"[跳过] 今日 {r_type} 报告已推送过（如需重发请加 --force）。")
+            log(f"[跳过] {target_str} 的 {r_type} 报告已推送过（如需重发请加 --force）。")
             continue
 
         stats = rep["stats"]
@@ -901,13 +935,13 @@ def notify(force: bool = False) -> None:
         total = stats["total_days"]
 
         if r_type == "weekly":
-            date_label = f"{TODAY_STR}（市场周报）"
+            date_label = f"{target_str}（市场周报）"
             msg_text = (
                 f"【柬埔寨航空市场周报】{stats['start_date']}至{stats['end_date']}，"
                 f"已归档{avail}/{total}天共{ev_cnt}条重点动态，含Word/Excel附件下载，点击查看详情"
             )
         else:
-            date_label = f"{TODAY_STR}（阶段性月报）"
+            date_label = f"{target_str}（阶段性月报）"
             msg_text = (
                 f"【柬埔寨航空市场阶段性月报】{stats['start_date']}至{stats['end_date']}，"
                 f"已归档{avail}/{total}天共{ev_cnt}条重点动态，含Word/Excel附件下载，点击查看详情"
@@ -921,27 +955,31 @@ def notify(force: bool = False) -> None:
         _save_push_log(push_log)
         time.sleep(1.0)
 
+
 def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] not in {"build", "notify", "all"}:
-        print("用法：python run_periodic.py build | notify | all [--force-month] [--force]")
+        print("用法：python run_periodic.py build | notify | all [--force-month] [--force] [--date YYYY-MM-DD]")
         return 2
 
     cmd = sys.argv[1]
-    force_month = "--force-month" in sys.argv[2:]
-    force_push = "--force" in sys.argv[2:]
+    extra_args = sys.argv[2:]
+    force_month = "--force-month" in extra_args
+    force_push = "--force" in extra_args
+    target_date = parse_target_date(extra_args)
 
     try:
         if cmd == "build":
-            build(force_month=force_month)
+            build(target_date=target_date, force_month=force_month)
         elif cmd == "notify":
-            notify(force=force_push)
+            notify(target_date=target_date, force=force_push)
         elif cmd == "all":
-            build(force_month=force_month)
-            notify(force=force_push)
+            build(target_date=target_date, force_month=force_month)
+            notify(target_date=target_date, force=force_push)
         return 0
     except Exception as exc:
         log(f"[ERROR] {type(exc).__name__}: {exc}")
         return 1
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
