@@ -1,5 +1,9 @@
 requests
 feedparser
 pandas
-openpyxl
+python-dotenv
+openai
 python-docx
+openpyxl
+beautifulsoup4
+pypdf
