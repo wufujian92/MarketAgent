@@ -126,6 +126,118 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+def canonicalize_url(url: str) -> str:
+    """标准化新闻链接，去除追踪参数以便历史跨日比对"""
+    clean = (url or "").strip()
+    if not clean:
+        return ""
+    return re.sub(r"([?&])(utm_[^=&]+|ocid|ved|usg|hl|gl|ceid)=[^&]*", "", clean).rstrip("?&")
+
+
+def load_historical_news(lookback_days: int = 14) -> list[dict[str, str]]:
+    """
+    读取历史日报JSON（排除今日同一天多次调试生成的文件），
+    用于过滤往期已经推送/抓取过的重复新闻。
+    """
+    history_items: list[dict[str, str]] = []
+    cutoff_date = (NOW_KH - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+
+    for json_file in sorted(REPORTS_DIR.glob("daily_*.json"), reverse=True):
+        name = json_file.name
+        # 跳过今天生成的日报文件，避免同一天重跑 build 时把当天新闻误判为历史新闻
+        if name.startswith(f"daily_{TODAY}"):
+            continue
+        date_match = re.match(r"^daily_(\d{4}-\d{2}-\d{2})", name)
+        if date_match and date_match.group(1) < cutoff_date:
+            continue
+        try:
+            data = json.loads(json_file.read_text(encoding="utf-8"))
+            news_list = data.get("news") or []
+            for item in news_list:
+                if isinstance(item, dict):
+                    history_items.append(item)
+                    for extra in item.get("其他来源") or []:
+                        if isinstance(extra, dict):
+                            history_items.append(extra)
+        except Exception as exc:
+            log(f"[警告] 读取历史报告 {name} 失败（已跳过）：{exc}")
+
+    return history_items
+
+
+def is_in_history(
+    title: str,
+    link: str,
+    history_items: list[dict[str, str]],
+    history_urls: set[str],
+    history_keys: set[str],
+    threshold: float = 0.62,
+) -> bool:
+    """检查当前新闻（含原始英文标题或翻译后中文标题）是否已在历史日报中出现过"""
+    canon_url = canonicalize_url(link)
+    if canon_url and canon_url in history_urls:
+        return True
+
+    norm_key = _normalise_title(title)
+    if norm_key and norm_key in history_keys:
+        return True
+
+    fp = _event_fingerprint(title)
+    for hist in history_items:
+        hist_title = hist.get("标题", "")
+        if not hist_title:
+            continue
+        old_fp = _event_fingerprint(hist_title)
+        if fp and old_fp and fp == old_fp:
+            return True
+        if _title_similarity(title, hist_title) >= threshold:
+            return True
+    return False
+
+
+def filter_historical_duplicates(
+    items: list[dict[str, str]],
+    history_items: list[dict[str, str]],
+    threshold: float = 0.62,
+) -> list[dict[str, str]]:
+    """过滤掉历史日报中已经出现过的新闻条目"""
+    if not items or not history_items:
+        return items
+
+    history_urls = {
+        canonicalize_url(h.get("链接", ""))
+        for h in history_items
+        if h.get("链接")
+    }
+    history_urls.discard("")
+
+    history_keys = {
+        _normalise_title(h.get("标题", ""))
+        for h in history_items
+        if h.get("标题")
+    }
+    history_keys.discard("")
+
+    filtered: list[dict[str, str]] = []
+    skipped = 0
+    for item in items:
+        if is_in_history(
+            item.get("标题", ""),
+            item.get("链接", ""),
+            history_items,
+            history_urls,
+            history_keys,
+            threshold=threshold,
+        ):
+            skipped += 1
+            continue
+        filtered.append(item)
+
+    if skipped:
+        log(f"历史去重：已过滤 {skipped} 条往期已报道新闻。")
+    return filtered
+
+
 def classify_news(title: str, default_category: str) -> str:
     """根据标题内容自动纠正归类；竞争监测专栏保留独立分类。"""
     lower = title.lower()
@@ -458,13 +570,28 @@ def get_feed_configs() -> list[dict[str, Any]]:
     ]
 
 
-def collect_news() -> list[dict[str, str]]:
+def collect_news(history_items: list[dict[str, str]] | None = None) -> list[dict[str, str]]:
     import feedparser
 
-    log(f"开始采集柬埔寨及区域市场动态（覆盖48小时内防漏筛）：{TODAY}")
+    log(f"开始采集柬埔寨及区域市场动态（覆盖48小时内防漏筛，自动过滤往期已报道）：{TODAY}")
     headers = {"User-Agent": "Mozilla/5.0 MarketAgent/1.0"}
     collected: list[dict[str, str]] = []
     seen: set[str] = set()
+
+    history_items = history_items or []
+    history_urls = {
+        canonicalize_url(h.get("链接", ""))
+        for h in history_items
+        if h.get("链接")
+    }
+    history_urls.discard("")
+    history_keys = {
+        _normalise_title(h.get("标题", ""))
+        for h in history_items
+        if h.get("标题")
+    }
+    history_keys.discard("")
+    skipped_history = 0
 
     for cfg in get_feed_configs():
         try:
@@ -497,6 +624,12 @@ def collect_news() -> list[dict[str, str]]:
                     continue
                 seen.add(dedupe_key)
 
+                if history_items and is_in_history(
+                    clean_title, link, history_items, history_urls, history_keys
+                ):
+                    skipped_history += 1
+                    continue
+
                 published = entry_datetime(entry)
                 collected.append(
                     {
@@ -518,7 +651,9 @@ def collect_news() -> list[dict[str, str]]:
     collected.sort(key=lambda x: x["发布时间"], reverse=True)
     before = len(collected)
     collected = deduplicate_news(collected)
-    log(f"采集完成：原始候选 {before} 条，事件去重后 {len(collected)} 条。")
+    log(
+        f"采集完成：跳过往期已抓 {skipped_history} 条，当日原始候选 {before} 条，事件去重后 {len(collected)} 条。"
+    )
     return collected
 
 
@@ -740,9 +875,13 @@ def save_reports(items: list[dict[str, str]], analysis: str) -> None:
 
 
 def build() -> None:
-    news = collect_news()
+    history_items = load_historical_news(lookback_days=14)
+    log(f"已加载近14天历史新闻记录共 {len(history_items)} 条用于跨日去重。")
+    news = collect_news(history_items=history_items)
     news = translate_titles_to_zh(news)
     news = deduplicate_news(news)
+    # 英文标题翻译为中文后再次与历史中文标题交叉比对，拦截跨语言重复报道
+    news = filter_historical_duplicates(news, history_items)
     analysis = make_analysis(news)
     save_reports(news, analysis)
     log("BUILD_SUCCESS")
@@ -870,6 +1009,10 @@ def _event_fingerprint(title: str) -> str:
         return "scam_crackdown"
     if any(x in t for x in ["机场启用", "机场开通", "airport opens", "airport opening"]):
         return "airport_opening"
+    if ("海口" in t or "haikou" in t) and ("金边" in t or "phnom penh" in t) and any(
+        x in t for x in ["复航", "开通", "恢复", "航线", "直飞", "resume", "launch", "flight", "route"]
+    ):
+        return "haikou_pnh_route"
     return ""
 
 
@@ -897,7 +1040,7 @@ def deduplicate_news(news_list, threshold=0.62):
         if not title:
             continue
         url = (item.get("链接") or "").strip()
-        canonical_url = re.sub(r"([?&])(utm_[^=&]+|ocid|ved|usg)=[^&]*", "", url).rstrip("?&")
+        canonical_url = canonicalize_url(url)
         if canonical_url and canonical_url in url_seen:
             continue
 
