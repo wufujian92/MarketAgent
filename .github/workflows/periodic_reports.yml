@@ -57,7 +57,7 @@ jobs:
       - name: Step 2 - Commit and push periodic reports
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
           git add -f reports/ docs/
           git diff --staged --quiet || git commit -m "chore: update weekly/monthly market reports"
           git pull --rebase origin main || true
@@ -82,3 +82,15 @@ jobs:
           WX_OPENID: ${{ secrets.WX_OPENID }}
           WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
         run: python run_periodic.py notify
+
+      - name: Step 4 - Commit push log to prevent duplicate notifications
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+          if [ -f reports/periodic_push_log.json ]; then
+            git add -f reports/periodic_push_log.json
+            git diff --staged --quiet || git commit -m "chore: record periodic WeChat push log"
+            git pull --rebase origin main || true
+            git push
+          fi
