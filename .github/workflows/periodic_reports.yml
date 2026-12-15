@@ -1,4 +1,4 @@
-name: 每周市场周报与月报
+name: 市场动态周报与月报
 
 on:
   schedule:
