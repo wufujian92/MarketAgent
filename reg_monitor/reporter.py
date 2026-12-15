@@ -258,8 +258,7 @@ def generate_regulatory_html_report(
         [fn for fn in os.listdir(output_dir) if fn.startswith("reg_report_") and fn.endswith(".html")],
         reverse=True,
     )
-    links_li = "
-".join(
+    links_li = "\\n".join(
         f'<li><a href="{html.escape(fn)}">{html.escape(fn)}</a></li>' for fn in archive_files
     )
     index_html = f"""<!DOCTYPE html>
