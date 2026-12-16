@@ -1,15 +1,15 @@
-name: 柬埔寨航空业法律法规监测
+name: 柬埔寨航空业法规监测
 
 on:
   schedule:
-    # 1. 每日 09:30 柬埔寨时间 (UTC+7) = 02:30 UTC：日常巡检本周最新法规与高优预警
+    # 每日 09:30 柬埔寨时间（02:30 UTC）
     - cron: "30 2 * * *"
-    # 2. 每周三 14:00 柬埔寨时间 (UTC+7) = 07:00 UTC：准时生成合规周报/月末周三生成月报并推送
+    # 每周三 14:00 柬埔寨时间（07:00 UTC）
     - cron: "0 7 * * 3"
   workflow_dispatch:
     inputs:
       mode:
-        description: "运行模式 (weekly=本周最新 / monthly=本月最新)"
+        description: "运行模式 daily / weekly / monthly"
         required: false
         default: "weekly"
 
@@ -19,56 +19,46 @@ permissions:
 jobs:
   monitor-regulations:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pypdf python-docx openpyxl beautifulsoup4 requests python-dotenv
-
-      - name: Run Regulatory Intelligence Monitor
+          pip install requests beautifulsoup4 urllib3 openpyxl python-docx
+      - name: Run regulatory monitor
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-2.5-flash
           WX_APPID: ${{ secrets.WX_APPID }}
           WX_APPSECRET: ${{ secrets.WX_APPSECRET }}
           WX_OPENID: ${{ secrets.WX_OPENID }}
           WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
-          GITHUB_PAGES_URL: ${{ secrets.GITHUB_PAGES_URL }}
+          REG_REPORT_URL: ${{ secrets.REG_REPORT_URL }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'weekly' }}"
-          DAYS=7
-          # 判断是否为每月最后一周的周三（当天+7天跨入下个月），自动切换为月报模式
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%u)" = "3" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%H)" = "07" ]; then
             NEXT_WEEK_MONTH=$(date -u -d "+7 days" +%m)
             CURR_MONTH=$(date -u +%m)
             if [ "$NEXT_WEEK_MONTH" != "$CURR_MONTH" ]; then
-              MODE="monthly"
-              DAYS=30
+              MODE="monthly"; DAYS=30
             else
-              MODE="weekly"
-              DAYS=7
+              MODE="weekly"; DAYS=7
             fi
+          elif [ "${{ github.event_name }}" = "schedule" ]; then
+            MODE="daily"; DAYS=1
+          else
+            MODE="${{ github.event.inputs.mode || 'weekly' }}"
+            case "$MODE" in daily) DAYS=1;; monthly) DAYS=30;; *) MODE=weekly; DAYS=7;; esac
           fi
-          python run_reg_monitor.py --mode "$MODE" --days "$DAYS" --limit 8
-
-      - name: Commit SQLite database, HTML, Word and Excel reports
+          python run_reg_monitor.py --mode "$MODE" --days "$DAYS" --limit 20
+      - name: Commit reports and history
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          for target in data/ reg_reports/; do
-            if [ -e "$target" ]; then
-              git add "$target"
-            fi
-          done
-          git diff --staged --quiet || git commit -m "chore: update Cambodia regulatory intelligence reports [skip ci]"
+          git add reg_reports/
+          git diff --staged --quiet || git commit -m "chore: update regulatory reports [skip ci]"
           git push
-
