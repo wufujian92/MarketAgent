@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
-reg_monitor/analyzer.py - V2.1
-Cambodia Aviation Regulatory Intelligence Monitor - Deduplication & Gemini Compliance Analyzer
-"""
-
+"""柬埔寨法规监测分析器：中文标题校验、事件降级、相关性判断与差异化行动建议。"""
 import json
 import os
 import re
@@ -11,254 +7,215 @@ from difflib import SequenceMatcher
 import requests
 
 AIRLINE_DOMAINS = [
-    "航空安全与安保",
-    "航权时刻与运营许可",
-    "机场运行与收费",
-    "税务与财政",
-    "海关与货运",
-    "劳动与人事",
-    "公司运营与投资",
-    "旅客权益与数据",
+    "航空安全与安保", "航权时刻与运营许可", "机场运行与收费", "税务与财政",
+    "海关与货运", "劳动与人事", "公司运营与投资", "旅客权益与数据",
 ]
-
-AIRLINE_KEYWORDS = [
-    "airline", "aviation", "airport", "aircraft", "flight", "air operator",
-    "air navigation", "cargo", "customs", "tax", "vat", "withholding tax",
-    "work permit", "employment", "passenger", "ssca", "gdt", "gdce", "mlvt",
-    "civil aviation", "dangerous goods", "ground handling", "overflight", "landing",
-    "អាកាសចរណ៍", "អាកាសយានដ្ឋាន", "ពន្ធដារ", "គយ", "ការងារ",
+EVENT_PATTERNS = [
+    r"\btraining\b", r"\bworkshop\b", r"\bseminar\b", r"\bwebinar\b",
+    r"\blucky\s+draw\b", r"\blottery\b", r"\bprize\b", r"\bceremony\b",
+    r"\bconference\b", r"\bmeeting\b", r"\bdelegation\b", r"\bcourtesy\s+call\b",
+    r"វគ្គបណ្តុះបណ្តាល", r"សិក្ខាសាលា", r"ចាប់រង្វាន់", r"ពិធី",
 ]
+NAV_TITLES = {
+    "taxpayers", "home", "about", "about us", "contact", "news", "events",
+    "publications", "services", "statistics", "login", "search", "menu",
+    "read more", "view all", "tax types briefly", "e-tax portal",
+}
+DOMAIN_RULES = [
+    ("税务与财政", ("tax", "vat", "withholding", "income tax", "gdt", "mef", "ពន្ធ")),
+    ("海关与货运", ("customs", "gdce", "cargo", "freight", "import", "export", "គយ")),
+    ("劳动与人事", ("labor", "labour", "mlvt", "nssf", "work permit", "employment", "ការងារ")),
+    ("航空安全与安保", ("aviation safety", "security", "dangerous goods", "airworthiness", "icao", "អាកាសចរណ៍")),
+    ("航权时刻与运营许可", ("air operator", "flight permit", "traffic right", "slot", "overflight", "route")),
+    ("机场运行与收费", ("airport", "landing fee", "navigation fee", "ground handling", "terminal")),
+    ("外汇与跨境结算", ("exchange", "remittance", "bank", "payment", "nbc")),
+    ("旅客权益与数据", ("passenger rights", "consumer", "privacy", "personal data", "refund", "cybersecurity")),
+]
+FORMAL_TYPES = {"LAW", "ROYAL_DECREE", "SUB_DECREE", "PRAKAS", "CIRCULAR", "NOTIFICATION", "OFFICIAL_DOCUMENT"}
 
+def _norm(s):
+    return re.sub(r"[^a-z0-9\u1780-\u17ff\u4e00-\u9fff]+", "", (s or "").lower())
 
-def _title_similarity(a: str, b: str) -> float:
-    na = re.sub(r"[^a-z0-9\u1780-\u17ff\u4e00-\u9fff]+", "", (a or "").lower())
-    nb = re.sub(r"[^a-z0-9\u1780-\u17ff\u4e00-\u9fff]+", "", (b or "").lower())
-    if not na or not nb:
-        return 0.0
-    return SequenceMatcher(None, na, nb).ratio()
+def _title_similarity(a, b):
+    a, b = _norm(a), _norm(b)
+    return SequenceMatcher(None, a, b).ratio() if a and b else 0.0
 
-
-def deduplicate_items(items: list, existing_keys: set = None) -> tuple:
-    """
-    Triple Deduplication:
-    1. Normalized URL
-    2. Official Document Number + Source ID
-    3. Title Similarity >= 0.86
-    Returns (unique_items, duplicate_count)
-    """
+def deduplicate_items(items, existing_keys=None):
     existing_keys = existing_keys or set()
-    seen_urls = set()
-    seen_doc_nos = set()
-    kept = []
-    dup_count = 0
-
+    seen, doc_seen, kept = set(), set(), []
     for item in items:
-        norm_u = item.get("normalized_url") or item.get("url", "").strip().lower()
-        doc_no = (item.get("doc_number") or "").strip().lower()
-        src_id = (item.get("source_id") or "").strip().lower()
+        url = item.get("normalized_url") or item.get("url", "").strip().lower()
+        doc = (item.get("doc_number") or "").strip().lower()
+        src = (item.get("source_id") or "").strip().lower()
         title = item.get("title", "")
-
-        if norm_u in seen_urls or norm_u in existing_keys:
-            dup_count += 1
+        if (url and (url in seen or url in existing_keys)) or (doc and f"{src}:{doc}" in doc_seen):
             continue
-
-        if doc_no and f"{src_id}:{doc_no}" in seen_doc_nos:
-            dup_count += 1
+        if any(_title_similarity(title, x.get("title", "")) >= 0.91 for x in kept):
             continue
-
-        is_similar = any(_title_similarity(title, k.get("title", "")) >= 0.86 for k in kept)
-        if is_similar:
-            dup_count += 1
-            continue
-
-        seen_urls.add(norm_u)
-        if doc_no:
-            seen_doc_nos.add(f"{src_id}:{doc_no}")
+        if url:
+            seen.add(url)
+        if doc:
+            doc_seen.add(f"{src}:{doc}")
         kept.append(item)
-
-    return kept, dup_count
-
+    return kept, len(items) - len(kept)
 
 class RegulatoryAnalyzer:
     def __init__(self):
         self.api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        self.model = "gemini-2.5-flash"
-
-    def _build_pure_cn_fallback_title(self, item: dict) -> str:
-        """确保在无 AI 兜底情况下，主标题依然保持 100% 纯中文，不残留外文字符"""
-        source_cn = item.get("source_name") or "柬埔寨官方监管机构"
-        source_clean = re.sub(r"\s*\([A-Z]+\)", "", source_cn).strip()
-        doc_type = item.get("doc_type", "POLICY_NEWS")
-        doc_no = (item.get("doc_number") or "").strip()
-        raw_title = (item.get("title") or "").lower()
-
-        topic_hint = "最新监管文件"
-        if "tax" in raw_title or "ពន្ធ" in raw_title:
-            topic_hint = "税务申报与征管"
-        elif "customs" in raw_title or "គយ" in raw_title:
-            topic_hint = "海关清关与货运"
-        elif "aviation" in raw_title or "flight" in raw_title or "អាកាសចរណ៍" in raw_title:
-            topic_hint = "民航运行与安全"
-        elif "labor" in raw_title or "work permit" in raw_title or "ការងារ" in raw_title:
-            topic_hint = "劳动用工与工作证"
-        elif "training" in raw_title or "workshop" in raw_title:
-            topic_hint = "业务培训与宣讲"
-
-        type_short = {
-            "LAW": "法律",
-            "ROYAL_DECREE": "王令",
-            "SUB_DECREE": "次级法令",
-            "PRAKAS": "部长令",
-            "CIRCULAR": "通告",
-            "NOTIFICATION": "官方通知",
-            "OFFICIAL_DOCUMENT": "官方公文",
-            "TRAINING_OR_EVENT": "培训活动通知",
-            "POLICY_NEWS": "监管动态",
-        }.get(doc_type, "监管文件")
-
-        no_part = f"（文号：{doc_no}）" if doc_no and doc_no != "待核实" else ""
-        return f"关于{topic_hint}的{source_clean}{type_short}{no_part}"
-
-    def _rule_based_fallback(self, item: dict) -> dict:
-        doc_type = item.get("doc_type", "POLICY_NEWS")
-        title = item.get("title", "")
-        raw_text = item.get("raw_text", "")
-        content_complete = item.get("content_complete", False)
-        combined = f"{title} {raw_text}".lower()
-
-        matched_kw = [kw for kw in AIRLINE_KEYWORDS if kw in combined]
-        is_relevant = len(matched_kw) > 0 or item.get("source_id") in ("SSCA", "GDT", "GDCE", "MLVT")
-
-        if doc_type == "TRAINING_OR_EVENT":
-            priority = "P3"
-            action_text = "本条为常规培训/宣讲活动，营业部财务或行政岗按需评估是否报名参加即可，无需调整合规制度。"
-        elif any(w in combined for w in ["air operator", "aviation safety", "dangerous goods", "flight permit", "deadline"]):
-            priority = "P0"
-            action_text = "涉及航权安全或强制期限，请航务/安保负责人立即点击原文链接核对截止时间与执行标准。"
-        elif doc_type in ("LAW", "ROYAL_DECREE", "SUB_DECREE", "PRAKAS") and is_relevant:
-            priority = "P1"
-            action_text = "请对应业务岗（财务/货运/人事）下载原文 PDF 核对新规适用范围，评估对营业部日常申报的影响。"
-        elif doc_type in ("CIRCULAR", "NOTIFICATION", "OFFICIAL_DOCUMENT"):
-            priority = "P2"
-            action_text = "建议作为常规监管动态留档跟踪，业务经办人在下次办理相关申报时留意最新指引。"
-        else:
-            priority = "P3"
-            action_text = "一般性政务动态，供营业部管理人员日常参考，暂无需采取合规整改行动。"
-
-        if not content_complete:
-            summary = "【正文未获取，待人工核实】仅捕获页面标题或外部文件链接，未提取到完整公文正文，严禁推测具体条款，请点击原文链接查阅。"
-        else:
-            summary = f"【本地规则初筛】已捕获公文正文（共 {len(raw_text)} 字符），系统检测到涉及关键领域：{', '.join(matched_kw[:5]) or '常规监管动态'}。"
-
-        return {
-            "cn_title": self._build_pure_cn_fallback_title(item),
-            "doc_category_cn": self._map_doc_type_cn(doc_type),
-            "doc_number": item.get("doc_number") or "待核实",
-            "publish_date": item.get("publish_date") or "待核实",
-            "effective_date": "待核实",
-            "priority": priority,
-            "domain": "税务与财政" if "tax" in combined else ("海关与货运" if "customs" in combined else "公司运营与投资"),
-            "is_airline_relevant": is_relevant,
-            "core_summary": summary,
-            "ca_impact": "当前未触发大模型深度条款比对，建议由对应岗位人员结合原文确认对中国国际航空金边营业部的具体适用性。",
-            "action_required": action_text,
-            "verification_status": "已获取正文" if content_complete else "正文未获取，待人工核实",
-        }
+        self.model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
     @staticmethod
-    def _map_doc_type_cn(doc_type: str) -> str:
-        mapping = {
-            "LAW": "法律",
-            "ROYAL_DECREE": "王令",
-            "SUB_DECREE": "次级法令",
-            "PRAKAS": "部长令",
-            "CIRCULAR": "通告",
-            "NOTIFICATION": "官方通知",
-            "OFFICIAL_DOCUMENT": "官方公文",
-            "TRAINING_OR_EVENT": "培训通知",
-            "POLICY_NEWS": "监管动态",
-        }
-        return mapping.get(doc_type, "监管动态")
+    def _is_event(item):
+        text = f"{item.get('title','')} {item.get('raw_text','')[:1200]}".lower()
+        return item.get("doc_type") == "TRAINING_OR_EVENT" or any(re.search(p, text, re.I) for p in EVENT_PATTERNS)
 
     @staticmethod
-    def _extract_json_text(raw_output: str) -> str:
-        cleaned = (raw_output or "").strip()
-        if cleaned.startswith("```"):
-            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-            cleaned = re.sub(r"\s*```$", "", cleaned)
-        return cleaned.strip()
+    def _domain(item):
+        text = f"{item.get('title','')} {item.get('raw_text','')[:1800]}".lower()
+        for domain, kws in DOMAIN_RULES:
+            if any(k in text for k in kws):
+                return domain
+        return "综合监管与政策动态"
 
-    def analyze_item(self, item: dict) -> dict:
-        if not self.api_key:
-            print("[Analyzer] Warning: GEMINI_API_KEY is empty, using fallback.", flush=True)
-            return self._rule_based_fallback(item)
-
-        content_complete = item.get("content_complete", False)
-        raw_text = (item.get("raw_text") or "")[:3500]
-        title = item.get("title", "")
-        source_name = item.get("source_name", "")
-        doc_type = item.get("doc_type", "")
-
-        prompt = f"""你是中国国际航空（Air China）金边营业部的资深航空法律与合规情报专家。
-请严格根据以下抓取的柬埔寨官方信息进行合规分析，并输出纯JSON（不要Markdown代码块）。
-
-【核心铁律 - 必须严格遵守】
-1. 100%全中文标题：cn_title 必须完整翻译为地道、专业的简体中文公文名称！严禁在 cn_title 中保留英文句子或高棉文字符（仅允许保留通用缩写如 VAT、SSCA、GDT 或官方数字文号）。
-2. 严禁编造：如果【正文内容】为空或显示“正文未获取”，必须在 core_summary 中明确写明“正文未获取，待人工核实”，绝不允许根据标题猜测或编造法律条款！
-3. 严格分级（P0-P3）：
-   - P0（立即处理）：航空运营许可/航权时刻强制变更、航空安全/安保紧急指令、即将到期的重大税务/海关强制申报期限。
-   - P1（重点关注）：实质性税收政策调整（VAT/WHT/CIT/PIT）、海关清关/航材进出口新规、外籍员工工作证/劳动法规实质变化。
-   - P2（一般跟踪）：行业政策征求意见、一般性监管通知、程序性指引。
-   - P3（信息参考）：培训通知（Training/Workshop）、会议活动、礼节性新闻（绝不能把培训通知评为P0/P1！）。
-4. 业务归属领域（必须从以下8项中选1项）：{", ".join(AIRLINE_DOMAINS)}
-
-【输入数据】
-- 发布机构：{source_name}
-- 初步类型：{doc_type}
-- 原始标题：{title}
-- 初步日期：{item.get("publish_date", "待核实")}
-- 正文是否完整：{"是" if content_complete else "否（正文未获取）"}
-- 正文内容：{raw_text if raw_text else "（无正文内容，仅捕获标题或外部PDF链接）"}
-
-请返回严格符合以下字段的JSON对象：
-{{
-  "cn_title": "纯简体中文文件名称（严禁直接复制英文或高棉文原标题）",
-  "doc_category_cn": "法律/王令/次级法令/部长令/通告/培训通知/监管新闻 之一",
-  "doc_number": "提取的文号，无则填 待核实",
-  "publish_date": "YYYY-MM-DD，无则填 待核实",
-  "effective_date": "生效日期，无则填 待核实",
-  "priority": "P0 或 P1 或 P2 或 P3",
-  "domain": "8大监测领域之一",
-  "is_airline_relevant": true 或 false,
-  "core_summary": "完整中文译述与核心条款（回答：文件是什么、发布了什么新规定、哪些条款变化、适用对象；若无正文必须写明：正文未获取，待人工核实）",
-  "ca_impact": "对中国国际航空金边营业部的具体业务影响分析",
-  "action_required": "针对本条文件的具体岗位行动建议（禁止使用千篇一律的模板套话）",
-  "verification_status": "已获取正文 或 正文未获取，待人工核实"
-}}"""
-
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
-
-        try:
-            resp = requests.post(endpoint, json=payload, timeout=18)
-            if resp.status_code == 200:
-                data = resp.json()
-                text_out = data["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(self._extract_json_text(text_out))
-                if not parsed.get("cn_title"):
-                    parsed["cn_title"] = self._build_pure_cn_fallback_title(item)
-                if item.get("doc_type") == "TRAINING_OR_EVENT" and parsed.get("priority") in ("P0", "P1"):
-                    parsed["priority"] = "P3"
-                if not content_complete and "正文未获取" not in parsed.get("core_summary", ""):
-                    parsed["core_summary"] = "【正文未获取，待人工核实】" + parsed.get("core_summary", "")
-                    parsed["verification_status"] = "正文未获取，待人工核实"
-                return parsed
+    @staticmethod
+    def _chinese_title(item, ai_title=""):
+        """AI标题只有在确认为中文时才采用；否则用规则生成可读中文标题。"""
+        candidate = (ai_title or "").strip()
+        has_khmer = bool(re.search(r"[\u1780-\u17ff]", candidate))
+        latin_words = re.findall(r"[A-Za-z]{3,}", candidate)
+        if candidate and not has_khmer and len(latin_words) <= 1 and re.search(r"[\u4e00-\u9fff]", candidate):
+            return candidate[:100]
+        text = f"{item.get('title','')} {item.get('raw_text','')[:500]}".lower()
+        source = item.get("source_name", "柬埔寨监管机构")
+        doc_type = item.get("doc_type", "POLICY_NEWS")
+        domain = RegulatoryAnalyzer._domain(item)
+        if RegulatoryAnalyzer._is_event(item):
+            if any(k in text for k in ("lucky draw", "lottery", "ចាប់រង្វាន់")):
+                subject = "税务发票抽奖活动"
+            elif any(k in text for k in ("training", "វគ្គបណ្តុះបណ្តាល")):
+                subject = "业务培训活动"
             else:
-                print(f"[Analyzer] Gemini HTTP {resp.status_code} for '{title[:40]}': {resp.text[:150]}", flush=True)
-        except Exception as e:
-            print(f"[Analyzer] Gemini fallback for '{title[:40]}': {e}", flush=True)
+                subject = "行业交流活动"
+            return f"{source}关于{subject}的活动信息"
+        type_map = {
+            "LAW": "法律", "ROYAL_DECREE": "王令", "SUB_DECREE": "次级法令",
+            "PRAKAS": "部长令", "CIRCULAR": "通告", "NOTIFICATION": "通知",
+            "OFFICIAL_DOCUMENT": "官方文件", "POLICY_NEWS": "政策动态",
+        }
+        subject_map = {
+            "税务与财政": "税务申报与财政管理", "海关与货运": "海关监管与货运管理",
+            "劳动与人事": "劳动用工与社会保障", "航空安全与安保": "航空安全与安保",
+            "航权时刻与运营许可": "航空运营许可与航权管理", "机场运行与收费": "机场运行与收费",
+            "旅客权益与数据": "旅客权益与数据保护", "外汇与跨境结算": "外汇与跨境结算",
+            "综合监管与政策动态": "相关监管事项",
+        }
+        return f"{source}{type_map.get(doc_type, '监管动态')}：{subject_map.get(domain, '相关监管事项')}"
 
-        return self._rule_based_fallback(item)
+    @staticmethod
+    def _action(item, priority, domain, event, complete):
+        if event:
+            return "本条属于培训、宣传或一般活动信息，不构成已识别的强制性合规变更；仅在主题与营业部岗位相关且有参训需求时转行政/财务岗评估，默认不安排整改。"
+        if not complete:
+            return "当前未取得可核验的正文或附件。请先打开官方原文/下载附件，确认文件性质、适用对象、发布日期及生效日期；在核实前不据此变更操作流程。"
+        actions = {
+            "税务与财政": "转财务岗核对税种、申报主体、申报周期、税率/计算口径及执行日期；仅在条款确实适用于本营业部时更新税务日历和申报操作清单。",
+            "海关与货运": "转货运及地面操作岗位核对适用货物、申报资料、清关责任方和实施日期；确认影响现有货运流程后再修订操作指引。",
+            "劳动与人事": "转人事/行政岗核对适用员工类别、许可或社保义务、办理时限及过渡安排；确认适用后更新人员台账和办理提醒。",
+            "航空安全与安保": "立即转航务/安全负责人核对指令适用范围、强制执行要求和生效时间；如涉及运行限制，按公司安全管理程序升级报告。",
+            "航权时刻与运营许可": "转航务/销售负责人核对航权、航班计划、许可条件及申报期限；确认适用后同步调整运行和销售安排。",
+            "机场运行与收费": "转机场协调及财务岗位核对收费项目、计费标准、适用机场和执行日期；与机场/地服账单核对后更新预算及结算参数。",
+            "旅客权益与数据": "转客运/客服及信息岗位核对适用旅客场景、告知/留存义务和执行日期；确认影响后更新服务话术及数据处理流程。",
+            "外汇与跨境结算": "转财务岗核对适用交易、币种、申报/结算要求及生效日期；确认涉及现有收付款后再调整结算操作。",
+        }
+        return actions.get(domain, "由对应业务负责人核对文件适用对象、强制性要求和实施日期；确认与营业部现行业务直接相关后，再提出具体流程调整。")
+
+    def _fallback(self, item):
+        event = self._is_event(item)
+        domain = self._domain(item)
+        complete = bool(item.get("content_complete") and len(item.get("raw_text", "")) >= 120)
+        doc_type = item.get("doc_type", "POLICY_NEWS")
+        text = f"{item.get('title','')} {item.get('raw_text','')}".lower()
+        relevant = domain != "综合监管与政策动态" or item.get("source_id") == "SSCA"
+        if event:
+            priority = "P3"
+        elif not relevant:
+            priority = "P3"
+        elif any(x in text for x in ("immediate effect", "effective immediately", "safety directive", "flight suspension", "air operator certificate")):
+            priority = "P0"
+        elif doc_type in {"LAW", "ROYAL_DECREE", "SUB_DECREE", "PRAKAS"}:
+            priority = "P1"
+        elif doc_type in {"CIRCULAR", "NOTIFICATION", "OFFICIAL_DOCUMENT"}:
+            priority = "P2"
+        else:
+            priority = "P3"
+        if not complete:
+            summary = "未取得足以核验的正文内容。当前仅能确认官方页面出现相关标题/链接，不能据此认定存在新义务或推断具体条款。"
+            verify = "正文未获取，待人工核实"
+        else:
+            raw = re.sub(r"\s+", " ", item.get("raw_text", "")).strip()
+            summary = f"已抓取正文片段（约{len(raw)}字符），但尚未完成逐条法律条款核验。请以官方原文为准。"
+            verify = "已获取正文，待条款核验"
+        return {
+            "cn_title": self._chinese_title(item), "doc_category_cn": self._map_doc_type_cn(doc_type),
+            "doc_number": item.get("doc_number") or "待核实",
+            "publish_date": item.get("publish_date") or "待核实", "effective_date": "待核实",
+            "priority": priority, "domain": domain, "is_airline_relevant": relevant,
+            "core_summary": summary, "ca_impact": "目前不能仅凭页面标题确认对驻柬航空公司业务产生直接影响；须结合文件适用对象及营业部实际业务核验。",
+            "action_required": self._action(item, priority, domain, event, complete),
+            "verification_status": verify, "is_event": event,
+        }
+
+    @staticmethod
+    def _map_doc_type_cn(doc_type):
+        return {
+            "LAW": "法律", "ROYAL_DECREE": "王令", "SUB_DECREE": "次级法令",
+            "PRAKAS": "部长令", "CIRCULAR": "通告", "NOTIFICATION": "官方通知",
+            "OFFICIAL_DOCUMENT": "官方文件", "TRAINING_OR_EVENT": "培训/活动信息",
+            "POLICY_NEWS": "政策动态",
+        }.get(doc_type, "政策动态")
+
+    def analyze_item(self, item):
+        fallback = self._fallback(item)
+        # 活动信息不调用AI定级，避免培训/抽奖/会议被误判为P0/P1。
+        if fallback["is_event"] or not self.api_key:
+            return fallback
+        raw_text = (item.get("raw_text") or "")[:5000]
+        if len(raw_text) < 120:
+            return fallback
+        prompt = f"""你是柬埔寨法规情报分析员。只依据下列官方页面正文，不得推测。
+返回JSON字段：cn_title,doc_category_cn,doc_number,publish_date,effective_date,priority,domain,is_airline_relevant,core_summary,ca_impact,action_required,verification_status。
+规则：
+1) cn_title必须是简体中文；不得输出英文或高棉文原题。不能可靠翻译时写“{fallback['cn_title']}”。
+2) 培训、抽奖、会议、庆典、宣传活动一律P3，不得列为法规或合规预警。
+3) 正文没有明确写明的生效日期、文号必须写“待核实”，不得推断。
+4) 只有存在明确强制义务且适用于航空公司/在柬经营企业时才可评P0/P1；普通培训、导航页、一般新闻P3。
+5) core_summary必须概括实际正文条款；不得用“已捕获原文内容”代替摘要。
+6) action_required必须结合本条具体主题给出一个动作，不得重复通用口号；无实质影响写明“暂不需要调整流程”。
+发布机构：{item.get('source_name')}
+标题：{item.get('title')}
+文件类型：{item.get('doc_type')}
+页面正文：{raw_text}
+本地初判领域：{fallback['domain']}
+"""
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        payload = {"contents":[{"parts":[{"text":prompt}]}],
+                   "generationConfig":{"temperature":0.1,"responseMimeType":"application/json"}}
+        try:
+            r = requests.post(endpoint, json=payload, timeout=25)
+            r.raise_for_status()
+            out = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            out = re.sub(r"^```(?:json)?\s*|\s*```$", "", out.strip(), flags=re.I)
+            ai = json.loads(out)
+            result = {**fallback, **ai}
+            result["cn_title"] = self._chinese_title(item, ai.get("cn_title", ""))
+            if result.get("effective_date") in ("", None, "未注明", "未提及"):
+                result["effective_date"] = "待核实"
+            if result.get("priority") not in ("P0", "P1", "P2", "P3"):
+                result["priority"] = fallback["priority"]
+            if result.get("domain") not in AIRLINE_DOMAINS:
+                result["domain"] = fallback["domain"]
+            result["is_event"] = False
+            return result
+        except Exception as exc:
+            print(f"[Analyzer] AI分析失败，使用规则结果：{exc}", flush=True)
+            return fallback
