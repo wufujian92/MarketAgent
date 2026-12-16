@@ -1,290 +1,335 @@
-import hashlib
+# -*- coding: utf-8 -*-
+"""
+reg_monitor/fetcher.py - V2.0
+Cambodia Aviation Regulatory Intelligence Monitor - Web & PDF Fetcher
+"""
+
 import re
+import ssl
 import time
-from datetime import datetime, timezone
-from urllib.parse import urljoin, urlparse
+import urllib3
+from datetime import datetime, timedelta
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode
 
 import requests
-import urllib3
 from bs4 import BeautifulSoup
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,km;q=0.8",
 }
 
-REGULATORY_SOURCES = [
-    {
-        "source_id": "SSCA",
-        "source_name": "柬埔寨民航国务秘书处 (SSCA)",
-        "domain_id": "AVIATION_OPS",
-        "domain_name": "航权时刻与外航运营许可",
-        "urls": [
-            "https://www.civilaviation.gov.kh/",
-            "https://www.civilaviation.gov.kh/legislation-regulations-publication/",
-        ],
-    },
-    {
-        "source_id": "GDT",
-        "source_name": "柬埔寨国家税务总局 (GDT)",
-        "domain_id": "TAX_FISCAL",
-        "domain_name": "税务申报与财政法规",
-        "urls": [
-            "https://www.tax.gov.kh/en/all-categories",
-            "https://www.tax.gov.kh/en",
-        ],
-    },
-    {
-        "source_id": "GDCE",
-        "source_name": "柬埔寨海关总署 (GDCE)",
-        "domain_id": "CUSTOMS_CARGO",
-        "domain_name": "海关清关与航材货运",
-        "urls": [
-            "https://customs.gov.kh/en/laws-and-regulations",
-            "https://customs.gov.kh/en/news",
-        ],
-    },
-    {
-        "source_id": "MEF",
-        "source_name": "柬埔寨财经部 (MEF)",
-        "domain_id": "TAX_FISCAL",
-        "domain_name": "税务申报与财政法规",
-        "urls": [
-            "https://mef.gov.kh/",
-        ],
-    },
-    {
-        "source_id": "MLVT",
-        "source_name": "柬埔寨劳工与职业培训部 (MLVT)",
-        "domain_id": "LABOR_PERMIT",
-        "domain_name": "劳工用工与外籍雇员许可",
-        "urls": [
-            "https://www.mlvt.gov.kh/",
-        ],
-    },
-    {
-        "source_id": "MoC",
-        "source_name": "柬埔寨商业部 (MoC)",
-        "domain_id": "INVEST_CORP",
-        "domain_name": "外商投资与公司注册",
-        "urls": [
-            "https://www.moc.gov.kh/",
-        ],
-    },
-    {
-        "source_id": "NBC",
-        "source_name": "柬埔寨国家银行 (NBC)",
-        "domain_id": "FX_SETTLEMENT",
-        "domain_name": "外汇管制与跨境结算",
-        "urls": [
-            "https://www.nbc.gov.kh/english/news_and_events/news.php",
-        ],
-    },
-    {
-        "source_id": "CDC",
-        "source_name": "柬埔寨发展理事会 (CDC)",
-        "domain_id": "INVEST_CORP",
-        "domain_name": "外商投资与公司注册",
-        "urls": [
-            "https://cdc.gov.kh/",
-        ],
-    },
+NAV_NOISE_PATTERNS = [
+    r"^home$", r"^about(\s+us)?$", r"^contact(\s+us)?$", r"^privacy\s+policy$",
+    r"^terms\s+of\s+use$", r"^site\s*map$", r"^login$", r"^sign\s*in$", r"^register$",
+    r"^search$", r"^menu$", r"^read\s+more$", r"^view\s+all$", r"^more\s+details?$",
+    r"^download$", r"^faq$", r"^career", r"^gallery$", r"^video", r"^e-?tax\s+portal$",
+    r"^tax\s+types?\s+briefly$", r"^taxpayers?$", r"^security\s*&\s*safety$",
+    r"^customs\s+procedures?$", r"^sub-?decree$", r"^circular$", r"^prakas$",
+    r"^royal\s+decree$", r"^law$", r"^laws?\s+and\s+regulations?$", r"^news$",
+    r"^events?$", r"^publications?$", r"^services?$", r"^statistics?$",
 ]
 
-NAV_BLACKLIST_EXACT = {
-    "home", "about", "about us", "contact", "contact us", "privacy policy",
-    "terms of use", "faq", "faqs", "sitemap", "login", "register", "search",
-    "read more", "view all", "more", "download", "laws & regulations",
-    "legislation regulations & publication", "e-library & resources",
-    "security & safety", "customs procedures", "asean tariff finder",
-    "focal point of gdce", "personnel licenses", "taxpayers",
-    "sub-decree", "circular", "tax types briefly", "gdt e-tax portal",
-    "news", "events", "announcements", "notifications", "publications",
-    "english", "khmer", "ភាសាខ្មែរ", "[email protected]"
+TRAINING_EVENT_PATTERNS = [
+    r"\btraining\b", r"\bworkshop\b", r"\bseminar\b", r"\bwebinar\b",
+    r"\blucky\s+draw\b", r"\blottery\b", r"\bprize\b", r"\bceremony\b",
+    r"\bsports?\b", r"\bfootball\b", r"\bcharity\b", r"\bcourtesy\s+call\b",
+    r"\bmeeting\s+with\b", r"\bdelegation\b", r"\bcongratulat",
+    r"វគ្គបណ្តុះបណ្តាល", r"សិក្ខាសាលា", r"ចាប់រង្វាន់",
+]
+
+DATE_PATTERNS = [
+    r"(\d{4}-\d{1,2}-\d{1,2})",
+    r"(\d{1,2}/\d{1,2}/\d{4})",
+    r"(\d{1,2}-\d{1,2}-\d{4})",
+    r"(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4})",
+    r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4})",
+]
+
+MONTH_MAP = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12
 }
 
-NON_REGULATORY_KEYWORDS = [
-    "lottery", "lucky draw", "lucky receipt", "training course", "workshop",
-    "seminar", "blood donation", "sport", "football", "celebration",
-    "congratulation", "condolence", "courtesy call", "welcome",
-    "វិក្កយបត្រនាំសំណាង", "ចាប់ឆ្នោត", "វគ្គបណ្តុះបណ្តាល", "សិក្ខាសាលា",
-    "ជំនួបសម្តែងការគួរសម"
-]
+
+def normalize_url(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme.lower() or "https"
+    netloc = parsed.netloc.lower()
+    path = re.sub(r"/+", "/", parsed.path).rstrip("/") or "/"
+    drop_params = {"utm_source", "utm_medium", "utm_campaign", "fbclid", "lang"}
+    qs = [(k, v) for k, v in parse_qsl(parsed.query) if k.lower() not in drop_params]
+    query = urlencode(sorted(qs))
+    return urlunparse((scheme, netloc, path, "", query, ""))
 
 
-def is_valid_regulatory_title(title: str, url: str) -> bool:
-    if not title or not url:
-        return False
-    clean_title = re.sub(r"\s+", " ", title).strip()
-    lower_title = clean_title.lower()
-    lower_url = url.lower()
+def parse_date_string(text: str):
+    if not text:
+        return None
+    for pat in DATE_PATTERNS:
+        m = re.search(pat, text, re.IGNORECASE)
+        if not m:
+            continue
+        raw = m.group(1).strip()
+        for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(raw, fmt)
+            except ValueError:
+                pass
+        m2 = re.match(r"(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})", raw)
+        if m2:
+            d, mon, y = int(m2.group(1)), MONTH_MAP.get(m2.group(2).lower()), int(m2.group(3))
+            if mon:
+                try:
+                    return datetime(y, mon, d)
+                except ValueError:
+                    pass
+        m3 = re.match(r"([A-Za-z]{3})[a-z]*\s+(\d{1,2}),?\s+(\d{4})", raw)
+        if m3:
+            mon, d, y = MONTH_MAP.get(m3.group(1).lower()), int(m3.group(2)), int(m3.group(3))
+            if mon:
+                try:
+                    return datetime(y, mon, d)
+                except ValueError:
+                    pass
+    return None
 
-    if "@" in clean_title or lower_url.startswith(("mailto:", "tel:", "javascript:", "#")):
-        return False
 
-    if lower_title in NAV_BLACKLIST_EXACT:
-        return False
+def classify_preliminary_type(title: str, url: str, body: str = "") -> str:
+    t = (title or "").strip()
+    u = (url or "").lower()
+    combined = f"{t} {body[:500]}".lower()
 
-    if len(clean_title) < 12 and not lower_url.endswith(".pdf"):
-        return False
+    for pat in NAV_NOISE_PATTERNS:
+        if re.match(pat, t, re.IGNORECASE):
+            return "WEB_NAV_PAGE"
 
-    if len(clean_title.split()) <= 2 and not lower_url.endswith(".pdf") and not any("\u1780" <= ch <= "\u17ff" for ch in clean_title):
-        return False
+    if len(t) < 6 and not u.endswith(".pdf"):
+        return "WEB_NAV_PAGE"
 
-    for kw in NON_REGULATORY_KEYWORDS:
-        if kw in lower_title:
-            return False
+    if any(re.search(p, combined, re.IGNORECASE) for p in TRAINING_EVENT_PATTERNS):
+        return "TRAINING_OR_EVENT"
 
-    parsed = urlparse(url)
-    path = parsed.path.rstrip("/")
-    if path in ("", "/en", "/km", "/english", "/contact", "/contact-us", "/about", "/privacy-policy"):
-        return False
+    if re.search(r"\broyal\s+decree\b|ព្រះរាជក្រឹត្យ", combined):
+        return "ROYAL_DECREE"
+    if re.search(r"\bsub-?decree\b|អនុក្រឹត្យ", combined):
+        return "SUB_DECREE"
+    if re.search(r"\bprakas\b|ប្រកាស", combined):
+        return "PRAKAS"
+    if re.search(r"\bcircular\b|សារាចរ", combined):
+        return "CIRCULAR"
+    if re.search(r"\bnotification\b|\binstruction\b|\bdirective\b|សេចក្តីជូនដំណឹង|សេចក្តីណែនាំ", combined):
+        return "NOTIFICATION"
+    if re.search(r"\blaw\s+on\b|ច្បាប់ស្តីពី", combined):
+        return "LAW"
+    if u.endswith(".pdf"):
+        return "OFFICIAL_DOCUMENT"
 
-    return True
+    return "POLICY_NEWS"
 
 
-def extract_doc_number(title: str) -> str:
+def extract_doc_number(text: str) -> str:
+    if not text:
+        return ""
     patterns = [
-        r"(Prakas\s*No\.?\s*[\w\-/\.]+)",
-        r"(Sub-Decree\s*No\.?\s*[\w\-/\.]+)",
-        r"(Notification\s*No\.?\s*[\w\-/\.]+)",
-        r"(Circular\s*No\.?\s*[\w\-/\.]+)",
-        r"(Instruction\s*No\.?\s*[\w\-/\.]+)",
-        r"(No\.?\s*\d+[\w\-/\.]+)",
+        r"(?:No\.?|Number|Ref\.?)\s*[:#]?\s*([0-9]{1,5}\s*[A-Za-z/.-]{1,25})",
+        r"លេខ\s*[:：]?\s*([០-៩0-9]{1,5}\s*[^\s,，。]{1,25})",
     ]
     for pat in patterns:
-        m = re.search(pat, title, re.IGNORECASE)
+        m = re.search(pat, text, re.IGNORECASE)
         if m:
             return m.group(1).strip()
     return ""
 
 
-def detect_lang(text: str) -> str:
-    if any("\u1780" <= ch <= "\u17ff" for ch in text):
-        return "km"
-    if any("\u4e00" <= ch <= "\u9fff" for ch in text):
-        return "zh"
-    return "en"
+class RegulatoryFetcher:
+    def __init__(self, lookback_days: int = 7, max_items_per_source: int = 8):
+        self.lookback_days = lookback_days
+        self.max_items_per_source = max_items_per_source
+        self.cutoff_date = datetime.now() - timedelta(days=lookback_days)
+        self.session = requests.Session()
+        self.session.headers.update(HEADERS)
 
-
-def fetch_article_detail(url: str) -> str:
-    if url.lower().endswith(".pdf"):
-        return f"PDF 官方公文附件：{url}"
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=15, verify=False)
-        if resp.status_code != 200:
-            return ""
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "header", "footer", "aside"]):
-            tag.decompose()
-        main_node = soup.find("article") or soup.find("main") or soup.body
-        if not main_node:
-            return ""
-        text = re.sub(r"\s+", " ", main_node.get_text(" ", strip=True))
-        return text[:3000]
-    except Exception:
-        return ""
-
-
-class RegulationFetcher:
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def fetch_all(self, per_source_limit: int = 10, *args, **kwargs):
-        items = []
-        health_logs = []
-        seen_titles = set()
-        seen_urls = set()
-        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        for src in REGULATORY_SOURCES:
-            src_items = []
-            status = "OK"
-            http_code = 200
-            error_msg = ""
-            base_domain = urlparse(src["urls"][0]).netloc.replace("www.", "")
-
-            for page_url in src["urls"]:
+    def _safe_get(self, url: str, timeout: int = 8, allow_insecure_fallback: bool = False):
+        try:
+            resp = self.session.get(url, timeout=timeout, verify=True)
+            return resp, None
+        except requests.exceptions.SSLError as ssl_err:
+            if allow_insecure_fallback:
                 try:
-                    resp = requests.get(page_url, headers=HEADERS, timeout=20, verify=False)
-                    http_code = resp.status_code
-                    if resp.status_code == 403:
-                        status = "WAF_BLOCKED"
-                        error_msg = "触发防火墙拦截 (HTTP 403)"
-                        continue
-                    if resp.status_code >= 400:
-                        if status == "OK":
-                            status = "ERROR"
-                            error_msg = f"HTTP {resp.status_code}"
-                        continue
+                    resp = self.session.get(url, timeout=timeout, verify=False)
+                    return resp, "SSL_FALLBACK_USED"
+                except Exception as e2:
+                    return None, f"SSL_AND_RETRY_FAILED: {e2}"
+            return None, f"SSL_VERIFY_FAILED: {ssl_err}"
+        except requests.exceptions.Timeout:
+            return None, "TIMEOUT"
+        except Exception as e:
+            return None, str(e)[:120]
 
-                    soup = BeautifulSoup(resp.text, "html.parser")
-                    for a in soup.find_all("a", href=True):
-                        raw_href = a["href"].strip()
-                        full_url = urljoin(page_url, raw_href)
-                        link_domain = urlparse(full_url).netloc.replace("www.", "")
+    def _extract_detail_text(self, url: str, allow_insecure: bool = False):
+        if url.lower().endswith(".pdf"):
+            return "", None, "PDF_BINARY_LINK"
 
-                        if base_domain not in link_domain:
-                            continue
+        resp, warn = self._safe_get(url, timeout=8, allow_insecure_fallback=allow_insecure)
+        if not resp or resp.status_code != 200:
+            return "", None, warn or f"HTTP_{resp.status_code if resp else 'ERR'}"
 
-                        title = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
-                        if not is_valid_regulatory_title(title, full_url):
-                            continue
+        html = resp.text or ""
+        if "cf-browser-verification" in html or "Attention Required! | Cloudflare" in html:
+            return "", None, "WAF_BLOCKED"
 
-                        norm_title = re.sub(r"[^a-zA-Z0-9\u1780-\u17ff]", "", title.lower())
-                        if not norm_title or norm_title in seen_titles or full_url in seen_urls:
-                            continue
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["script", "style", "nav", "header", "footer", "aside", "form"]):
+            tag.decompose()
 
-                        seen_titles.add(norm_title)
-                        seen_urls.add(full_url)
+        content_node = (
+            soup.find("article")
+            or soup.find("div", class_=re.compile(r"content|article|post|detail|entry|news-body", re.I))
+            or soup.body
+        )
+        raw_text = content_node.get_text("\n", strip=True) if content_node else ""
+        lines = [ln.strip() for ln in raw_text.splitlines() if len(ln.strip()) > 2]
+        clean_text = "\n".join(lines)[:4500]
+        pub_dt = parse_date_string(clean_text[:1200])
+        return clean_text, pub_dt, "OK"
 
-                        detail_text = fetch_article_detail(full_url) or title
-                        content_hash = hashlib.sha256(f"{title}|{detail_text}".encode("utf-8")).hexdigest()
-                        doc_num = extract_doc_number(title)
-                        key_seed = f"{src['source_id']}:{doc_num or full_url}"
-                        reg_key = hashlib.sha256(key_seed.encode("utf-8")).hexdigest()[:24]
+    def fetch_source(self, source_cfg: dict) -> dict:
+        source_id = source_cfg.get("id") or source_cfg.get("source_id") or "UNKNOWN"
+        source_name = source_cfg.get("name", source_id)
+        base_url = source_cfg.get("url", "")
+        allow_insecure = bool(source_cfg.get("allow_insecure_ssl", False)) or ("ssca.gov.kh" in base_url.lower())
 
-                        src_items.append({
-                            "reg_key": reg_key,
-                            "source_id": src["source_id"],
-                            "source_name": src["source_name"],
-                            "domain_id": src["domain_id"],
-                            "domain_name": src["domain_name"],
-                            "doc_number": doc_num,
-                            "title_orig": title,
-                            "title": title,
-                            "url": full_url,
-                            "published_at": now_iso,
-                            "lang": detect_lang(title),
-                            "raw_text": detail_text,
-                            "content_hash": content_hash,
-                        })
+        print(f"[Fetcher] Scanning {source_id} ({base_url}) ...", flush=True)
+        resp, err = self._safe_get(base_url, timeout=10, allow_insecure_fallback=allow_insecure)
 
-                        if len(src_items) >= per_source_limit:
-                            break
-                    time.sleep(0.4)
-                except Exception as exc:
-                    if not src_items:
-                        status = "ERROR"
-                        http_code = 0
-                        error_msg = str(exc)[:200]
-
-            if src_items:
-                status = "OK"
-                http_code = 200
-                error_msg = ""
-
-            items.extend(src_items)
-            health_logs.append({
-                "source_id": src["source_id"],
-                "source_name": src["source_name"],
+        if not resp:
+            status = "WAF_BLOCKED" if (err and "403" in err) else "ERROR"
+            return {
+                "source_id": source_id,
+                "source_name": source_name,
                 "status": status,
-                "http_code": http_code,
-                "items_fetched": len(src_items),
-                "error_msg": error_msg,
+                "http_code": 0,
+                "error_detail": err or "CONNECTION_FAILED",
+                "raw_links_scanned": 0,
+                "items_fetched": 0,
+                "items": [],
+            }
+
+        if resp.status_code in (403, 429, 503):
+            return {
+                "source_id": source_id,
+                "source_name": source_name,
+                "status": "WAF_BLOCKED",
+                "http_code": resp.status_code,
+                "error_detail": f"HTTP_{resp.status_code}",
+                "raw_links_scanned": 0,
+                "items_fetched": 0,
+                "items": [],
+            }
+
+        html = resp.text or ""
+        if "Attention Required! | Cloudflare" in html or "Access Denied" in html[:800]:
+            return {
+                "source_id": source_id,
+                "source_name": source_name,
+                "status": "WAF_BLOCKED",
+                "http_code": resp.status_code,
+                "error_detail": "WAF_CHALLENGE_PAGE",
+                "raw_links_scanned": 0,
+                "items_fetched": 0,
+                "items": [],
+            }
+
+        soup = BeautifulSoup(html, "html.parser")
+        for nav_tag in soup(["nav", "header", "footer"]):
+            nav_tag.decompose()
+
+        candidates = []
+        seen_urls = set()
+        raw_links = soup.find_all("a", href=True)
+
+        for a in raw_links:
+            href = a.get("href", "").strip()
+            if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                continue
+
+            full_url = urljoin(base_url, href)
+            norm_u = normalize_url(full_url)
+            if norm_u in seen_urls or norm_u == normalize_url(base_url):
+                continue
+
+            title = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+            if not title or len(title) < 8:
+                continue
+
+            prelim_type = classify_preliminary_type(title, full_url)
+            if prelim_type == "WEB_NAV_PAGE":
+                continue
+
+            parent_text = a.parent.get_text(" ", strip=True) if a.parent else ""
+            list_date = parse_date_string(f"{title} {parent_text}")
+            if list_date and list_date < self.cutoff_date:
+                continue
+
+            seen_urls.add(norm_u)
+            candidates.append({
+                "title": title,
+                "url": full_url,
+                "normalized_url": norm_u,
+                "prelim_type": prelim_type,
+                "list_date": list_date,
             })
 
-        return items, health_logs
+        valid_items = []
+        for cand in candidates[: self.max_items_per_source]:
+            body_text, detail_dt, detail_status = self._extract_detail_text(
+                cand["url"], allow_insecure=allow_insecure
+            )
+            pub_dt = detail_dt or cand["list_date"]
+            if pub_dt and pub_dt < self.cutoff_date:
+                continue
+
+            final_type = classify_preliminary_type(cand["title"], cand["url"], body_text)
+            if final_type == "WEB_NAV_PAGE":
+                continue
+
+            doc_no = extract_doc_number(f"{cand['title']} {body_text[:600]}")
+            content_complete = len(body_text) >= 120 or cand["url"].lower().endswith(".pdf")
+
+            valid_items.append({
+                "source_id": source_id,
+                "source_name": source_name,
+                "title": cand["title"],
+                "url": cand["url"],
+                "normalized_url": cand["normalized_url"],
+                "doc_type": final_type,
+                "doc_number": doc_no,
+                "publish_date": pub_dt.strftime("%Y-%m-%d") if pub_dt else "待核实",
+                "date_verified": bool(pub_dt),
+                "raw_text": body_text,
+                "content_complete": content_complete,
+                "fetch_note": err or detail_status,
+            })
+            time.sleep(0.3)
+
+        status = "OK" if len(valid_items) > 0 else "EMPTY_OR_NO_WEEKLY_UPDATE"
+        return {
+            "source_id": source_id,
+            "source_name": source_name,
+            "status": status,
+            "http_code": resp.status_code,
+            "error_detail": err or ("NO_NEW_REGULATIONS_THIS_WEEK" if not valid_items else ""),
+            "raw_links_scanned": len(raw_links),
+            "items_fetched": len(valid_items),
+            "items": valid_items,
+        }
