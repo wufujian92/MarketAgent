@@ -37,12 +37,43 @@ P0_KEYWORDS = [
 ]
 
 
+def _get_available_models(api_key: str) -> list:
+    preferred = [
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-flash-latest",
+    ]
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
+        resp = requests.get(url, timeout=15)
+        if resp.status_code == 200:
+            models = resp.json().get("models", [])
+            supported = []
+            for m in models:
+                if "generateContent" in m.get("supportedGenerationMethods", []):
+                    name = m.get("name", "").replace("models/", "")
+                    if name and "gemini" in name:
+                        supported.append(name)
+            ordered = [m for m in preferred if m in supported]
+            for m in supported:
+                if m not in ordered and "embedding" not in m and "imagen" not in m and "veo" not in m:
+                    ordered.append(m)
+            if ordered:
+                return ordered[:5]
+    except Exception:
+        pass
+    return preferred
+
+
 def _call_gemini(prompt: str, api_key: str = "") -> str:
     key = (api_key or GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")).strip()
     if not key:
         raise RuntimeError("Missing GEMINI_API_KEY environment variable")
 
-    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    models = _get_available_models(key)
     last_err = None
 
     for model in models:
@@ -64,7 +95,7 @@ def _call_gemini(prompt: str, api_key: str = "") -> str:
                         parts = candidates[0].get("content", {}).get("parts", [])
                         if parts and "text" in parts[0]:
                             return parts[0]["text"]
-                last_err = f"{model} HTTP {resp.status_code}: {resp.text[:200]}"
+                last_err = f"{model} HTTP {resp.status_code}: {resp.text[:250]}"
                 if resp.status_code in (429, 500, 502, 503):
                     time.sleep(2 ** attempt)
                     continue
