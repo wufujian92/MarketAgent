@@ -1,10 +1,12 @@
-import os
+import hashlib
 import re
 import time
-import urllib3
-import requests
-from bs4 import BeautifulSoup
+from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse
+
+import requests
+import urllib3
+from bs4 import BeautifulSoup
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -16,68 +18,76 @@ HEADERS = {
 
 REGULATORY_SOURCES = [
     {
-        "id": "SSCA",
-        "name": "柬埔寨民航国务秘书处 (SSCA)",
-        "domain": "航权时刻与外航运营许可",
+        "source_id": "SSCA",
+        "source_name": "柬埔寨民航国务秘书处 (SSCA)",
+        "domain_id": "AVIATION_OPS",
+        "domain_name": "航权时刻与外航运营许可",
         "urls": [
             "https://www.civilaviation.gov.kh/",
             "https://www.civilaviation.gov.kh/legislation-regulations-publication/",
         ],
     },
     {
-        "id": "GDT",
-        "name": "柬埔寨国家税务总局 (GDT)",
-        "domain": "税务申报与财政法规",
+        "source_id": "GDT",
+        "source_name": "柬埔寨国家税务总局 (GDT)",
+        "domain_id": "TAX_FISCAL",
+        "domain_name": "税务申报与财政法规",
         "urls": [
             "https://www.tax.gov.kh/en/all-categories",
             "https://www.tax.gov.kh/en",
         ],
     },
     {
-        "id": "GDCE",
-        "name": "柬埔寨海关总署 (GDCE)",
-        "domain": "海关清关与航材货运",
+        "source_id": "GDCE",
+        "source_name": "柬埔寨海关总署 (GDCE)",
+        "domain_id": "CUSTOMS_CARGO",
+        "domain_name": "海关清关与航材货运",
         "urls": [
             "https://customs.gov.kh/en/laws-and-regulations",
             "https://customs.gov.kh/en/news",
         ],
     },
     {
-        "id": "MEF",
-        "name": "柬埔寨财经部 (MEF)",
-        "domain": "税务申报与财政法规",
+        "source_id": "MEF",
+        "source_name": "柬埔寨财经部 (MEF)",
+        "domain_id": "TAX_FISCAL",
+        "domain_name": "税务申报与财政法规",
         "urls": [
             "https://mef.gov.kh/",
         ],
     },
     {
-        "id": "MLVT",
-        "name": "柬埔寨劳工与职业培训部 (MLVT)",
-        "domain": "劳工用工与外籍雇员许可",
+        "source_id": "MLVT",
+        "source_name": "柬埔寨劳工与职业培训部 (MLVT)",
+        "domain_id": "LABOR_PERMIT",
+        "domain_name": "劳工用工与外籍雇员许可",
         "urls": [
             "https://www.mlvt.gov.kh/",
         ],
     },
     {
-        "id": "MoC",
-        "name": "柬埔寨商业部 (MoC)",
-        "domain": "外商投资与公司注册",
+        "source_id": "MoC",
+        "source_name": "柬埔寨商业部 (MoC)",
+        "domain_id": "INVEST_CORP",
+        "domain_name": "外商投资与公司注册",
         "urls": [
             "https://www.moc.gov.kh/",
         ],
     },
     {
-        "id": "NBC",
-        "name": "柬埔寨国家银行 (NBC)",
-        "domain": "外汇管制与跨境结算",
+        "source_id": "NBC",
+        "source_name": "柬埔寨国家银行 (NBC)",
+        "domain_id": "FX_SETTLEMENT",
+        "domain_name": "外汇管制与跨境结算",
         "urls": [
             "https://www.nbc.gov.kh/english/news_and_events/news.php",
         ],
     },
     {
-        "id": "CDC",
-        "name": "柬埔寨发展理事会 (CDC)",
-        "domain": "外商投资与公司注册",
+        "source_id": "CDC",
+        "source_name": "柬埔寨发展理事会 (CDC)",
+        "domain_id": "INVEST_CORP",
+        "domain_name": "外商投资与公司注册",
         "urls": [
             "https://cdc.gov.kh/",
         ],
@@ -149,7 +159,15 @@ def extract_doc_number(title: str) -> str:
         m = re.search(pat, title, re.IGNORECASE)
         if m:
             return m.group(1).strip()
-    return "未标注文号"
+    return ""
+
+
+def detect_lang(text: str) -> str:
+    if any("\u1780" <= ch <= "\u17ff" for ch in text):
+        return "km"
+    if any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        return "zh"
+    return "en"
 
 
 def fetch_article_detail(url: str) -> str:
@@ -166,117 +184,104 @@ def fetch_article_detail(url: str) -> str:
         if not main_node:
             return ""
         text = re.sub(r"\s+", " ", main_node.get_text(" ", strip=True))
-        return text[:2500]
+        return text[:3000]
     except Exception:
         return ""
-
-
-def fetch_all_sources():
-    items = []
-    source_status = []
-    seen_titles = set()
-    seen_urls = set()
-
-    for src in REGULATORY_SOURCES:
-        src_items = []
-        status = "OK"
-        note = "-"
-        http_code = 200
-        last_url = src["urls"][0]
-        base_domain = urlparse(src["urls"][0]).netloc.replace("www.", "")
-
-        for page_url in src["urls"]:
-            last_url = page_url
-            try:
-                resp = requests.get(page_url, headers=HEADERS, timeout=20, verify=False)
-                http_code = resp.status_code
-                if resp.status_code == 403:
-                    status = "WAF_BLOCKED"
-                    note = "触发防火墙拦截 (HTTP 403)"
-                    continue
-                if resp.status_code >= 400:
-                    if status == "OK":
-                        status = "ERROR"
-                        note = f"HTTP {resp.status_code}"
-                    continue
-
-                soup = BeautifulSoup(resp.text, "html.parser")
-                for a in soup.find_all("a", href=True):
-                    raw_href = a["href"].strip()
-                    full_url = urljoin(page_url, raw_href)
-                    link_domain = urlparse(full_url).netloc.replace("www.", "")
-
-                    if base_domain not in link_domain:
-                        continue
-
-                    title = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
-                    if not is_valid_regulatory_title(title, full_url):
-                        continue
-
-                    norm_title = re.sub(r"[^a-zA-Z0-9\u1780-\u17ff]", "", title.lower())
-                    if not norm_title or norm_title in seen_titles or full_url in seen_urls:
-                        continue
-
-                    seen_titles.add(norm_title)
-                    seen_urls.add(full_url)
-
-                    detail_text = fetch_article_detail(full_url)
-                    src_items.append({
-                        "source_id": src["id"],
-                        "source": src["name"],
-                        "source_name": src["name"],
-                        "domain": src["domain"],
-                        "doc_number": extract_doc_number(title),
-                        "title": title,
-                        "url": full_url,
-                        "raw_text": detail_text or title,
-                        "content": detail_text or title,
-                        "is_new": True,
-                    })
-
-                    if len(src_items) >= 6:
-                        break
-                time.sleep(0.5)
-            except Exception as exc:
-                if not src_items:
-                    status = "ERROR"
-                    http_code = 0
-                    note = str(exc)[:180]
-
-        if src_items:
-            status = "OK"
-            http_code = 200
-            note = "-"
-
-        items.extend(src_items)
-        source_status.append({
-            "source_id": src["id"],
-            "id": src["id"],
-            "source": src["name"],
-            "source_name": src["name"],
-            "name": src["name"],
-            "url": last_url,
-            "status": status,
-            "http_code": http_code,
-            "status_code": http_code,
-            "count": len(src_items),
-            "items_count": len(src_items),
-            "fetched_count": len(src_items),
-            "note": note,
-            "message": note,
-            "error_msg": "" if status == "OK" else note,
-            "error": "" if status == "OK" else note,
-        })
-
-    return items, source_status
 
 
 class RegulationFetcher:
     def __init__(self, *args, **kwargs):
         pass
 
-    def fetch_all(self, *args, **kwargs):
-        return fetch_all_sources()
+    def fetch_all(self, per_source_limit: int = 10, *args, **kwargs):
+        items = []
+        health_logs = []
+        seen_titles = set()
+        seen_urls = set()
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    def run(self, *args, **kwargs):
-        return fetch_all_sources()
+        for src in REGULATORY_SOURCES:
+            src_items = []
+            status = "OK"
+            http_code = 200
+            error_msg = ""
+            base_domain = urlparse(src["urls"][0]).netloc.replace("www.", "")
+
+            for page_url in src["urls"]:
+                try:
+                    resp = requests.get(page_url, headers=HEADERS, timeout=20, verify=False)
+                    http_code = resp.status_code
+                    if resp.status_code == 403:
+                        status = "WAF_BLOCKED"
+                        error_msg = "触发防火墙拦截 (HTTP 403)"
+                        continue
+                    if resp.status_code >= 400:
+                        if status == "OK":
+                            status = "ERROR"
+                            error_msg = f"HTTP {resp.status_code}"
+                        continue
+
+                    soup = BeautifulSoup(resp.text, "html.parser")
+                    for a in soup.find_all("a", href=True):
+                        raw_href = a["href"].strip()
+                        full_url = urljoin(page_url, raw_href)
+                        link_domain = urlparse(full_url).netloc.replace("www.", "")
+
+                        if base_domain not in link_domain:
+                            continue
+
+                        title = re.sub(r"\s+", " ", a.get_text(" ", strip=True))
+                        if not is_valid_regulatory_title(title, full_url):
+                            continue
+
+                        norm_title = re.sub(r"[^a-zA-Z0-9\u1780-\u17ff]", "", title.lower())
+                        if not norm_title or norm_title in seen_titles or full_url in seen_urls:
+                            continue
+
+                        seen_titles.add(norm_title)
+                        seen_urls.add(full_url)
+
+                        detail_text = fetch_article_detail(full_url) or title
+                        content_hash = hashlib.sha256(f"{title}|{detail_text}".encode("utf-8")).hexdigest()
+                        doc_num = extract_doc_number(title)
+
+                        src_items.append({
+                            "source_id": src["source_id"],
+                            "source_name": src["source_name"],
+                            "domain_id": src["domain_id"],
+                            "domain_name": src["domain_name"],
+                            "doc_number": doc_num,
+                            "title_orig": title,
+                            "title": title,
+                            "url": full_url,
+                            "published_at": now_iso,
+                            "lang": detect_lang(title),
+                            "raw_text": detail_text,
+                            "content_hash": content_hash,
+                        })
+
+                        if len(src_items) >= per_source_limit:
+                            break
+                    time.sleep(0.4)
+                except Exception as exc:
+                    if not src_items:
+                        status = "ERROR"
+                        http_code = 0
+                        error_msg = str(exc)[:200]
+
+            if src_items:
+                status = "OK"
+                http_code = 200
+                error_msg = ""
+
+            items.extend(src_items)
+            health_logs.append({
+                "source_id": src["source_id"],
+                "source_name": src["source_name"],
+                "status": status,
+                "http_code": http_code,
+                "items_fetched": len(src_items),
+                "error_msg": error_msg,
+            })
+
+        return items, health_logs
