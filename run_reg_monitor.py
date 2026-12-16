@@ -1,141 +1,153 @@
+# -*- coding: utf-8 -*-
 """
-柬埔寨航空法规智能监测系统 - 主控调度入口
-流程：抓取多源动态 -> 过滤非法规噪音（如抽奖/宣传新闻） -> AI翻译与合规影响评估 -> 生成中文HTML专报 -> 推送带专报链接的微信预警卡片
+run_reg_monitor.py - V2.0
+Main entry point for Cambodia Aviation Regulatory Intelligence Monitor (Weekly Latest Edition)
 """
 
-import argparse
-from datetime import datetime, timedelta, timezone
+import os
+import json
+from datetime import datetime, timedelta
+import requests
 
-from dotenv import load_dotenv
-
-from reg_monitor.analyzer import RegulationAnalyzer
-from reg_monitor.database import RegulationDB
-from reg_monitor.fetcher import RegulationFetcher
+from reg_monitor.fetcher import RegulatoryFetcher
+from reg_monitor.analyzer import RegulatoryAnalyzer, deduplicate_items
 from reg_monitor.reporter import (
-    generate_regulatory_html_report,
-    resolve_report_public_url,
-    send_wx_regulatory_alert,
+    compute_report_stats,
+    generate_html_report,
+    generate_word_report,
+    generate_excel_ledger,
 )
 
+SOURCES = [
+    {"id": "SSCA", "name": "柬埔寨民航国务秘书处 (SSCA)", "url": "https://www.civilaviation.gov.kh/", "allow_insecure_ssl": True},
+    {"id": "GDT", "name": "柬埔寨国家税务总局 (GDT)", "url": "https://www.tax.gov.kh/en", "allow_insecure_ssl": False},
+    {"id": "GDCE", "name": "柬埔寨海关总署 (GDCE)", "url": "https://www.customs.gov.kh/", "allow_insecure_ssl": False},
+    {"id": "MEF", "name": "柬埔寨财经部 (MEF)", "url": "https://mef.gov.kh/", "allow_insecure_ssl": False},
+    {"id": "MLVT", "name": "柬埔寨劳工与职业培训部 (MLVT)", "url": "https://www.mlvt.gov.kh/", "allow_insecure_ssl": False},
+    {"id": "MoC", "name": "柬埔寨商业部 (MoC)", "url": "https://www.moc.gov.kh/", "allow_insecure_ssl": False},
+    {"id": "NBC", "name": "柬埔寨国家银行 (NBC)", "url": "https://www.nbc.gov.kh/", "allow_insecure_ssl": False},
+    {"id": "CDC", "name": "柬埔寨发展理事会 (CDC)", "url": "https://cdc.gov.kh/", "allow_insecure_ssl": False},
+]
 
-def main() -> None:
-    load_dotenv()
+HISTORY_FILE = "reg_reports/history_keys.json"
 
-    parser = argparse.ArgumentParser(description="Cambodia Aviation Regulatory Intelligence Monitor")
-    parser.add_argument(
-        "--mode",
-        choices=["daily", "weekly", "monthly", "all"],
-        default="all",
-        help="运行模式：daily / weekly / monthly / all",
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=10,
-        help="每个信源最大抓取条目数",
-    )
-    args = parser.parse_args()
 
-    db = RegulationDB()
-    fetcher = RegulationFetcher()
-    analyzer = RegulationAnalyzer()
+def load_history_keys() -> set:
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception:
+            return set()
+    return set()
 
-    print(f"=== 启动柬埔寨法律法规动态智能监测系统 [模式: {args.mode}] ===")
 
-    if args.mode in ("daily", "all"):
-        raw_items, health_logs = fetcher.fetch_all(per_source_limit=args.limit)
-        for h in health_logs:
-            db.log_source_health(
-                source_id=h["source_id"],
-                source_name=h["source_name"],
-                status=h["status"],
-                http_code=h["http_code"],
-                items_fetched=h["items_fetched"],
-                error_msg=h["error_msg"],
-            )
+def save_history_keys(keys: set):
+    os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(list(keys))[-2000:], f, ensure_ascii=False, indent=2)
 
-        new_or_updated = 0
-        skipped_noise = 0
-        for item in raw_items:
-            # 1. 规则前置过滤：剔除发票抽奖、礼节性会见等非法规动态
-            is_reg, reason = analyzer.is_actual_regulation(item)
-            if not is_reg:
-                skipped_noise += 1
-                print(f"[SKIP-NOISE] {item['source_id']} - {item['title_orig'][:45]} ({reason})")
-                continue
 
-            domain_id, domain_name, priority, score = analyzer.classify_and_score(item)
-            item["domain_id"] = domain_id
-            item["domain_name"] = domain_name
-            item["priority"] = priority
-            item["score"] = score
+def send_wechat_alert(period_str: str, stats: dict, items: list):
+    appid = os.environ.get("WX_APPID", "").strip()
+    secret = os.environ.get("WX_APPSECRET", "").strip()
+    openid = os.environ.get("WX_OPENID", "").strip()
+    template_id = os.environ.get("WX_TEMPLATE_ID", "").strip()
+    report_url = os.environ.get("REG_REPORT_URL", "https://wufujian92.github.io/MarketAgent/reg_reports/latest.html").strip()
 
-            # 2. 先调用 AI 做二次法规甄别与中文翻译分析（避免非法规入库触发误报警）
-            ai_out = analyzer.analyze_regulation(item, change_type="NEW", prev_text=None)
-            if not ai_out.get("is_regulatory", True):
-                skipped_noise += 1
-                print(f"[SKIP-AI-NOISE] {item['source_id']} - {item['title_orig'][:45]} (AI判定非法律法规)")
-                continue
+    if not all([appid, secret, openid, template_id]):
+        print("[WeChat] Missing WeChat credentials, skipping push.", flush=True)
+        return
 
-            item["title_zh"] = ai_out["title_zh"]
-            item["summary_zh"] = ai_out["summary_zh"]
-            item["impact_analysis"] = ai_out["impact_analysis"]
-            item["action_items"] = ai_out["action_items"]
-            item["diff_summary"] = ai_out["diff_summary"]
+    try:
+        token_resp = requests.get(
+            f"https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid={appid}&secret={secret}",
+            timeout=10,
+        ).json()
+        access_token = token_resp.get("access_token")
+        if not access_token:
+            print(f"[WeChat] Token failed: {token_resp}", flush=True)
+            return
 
-            change_type, reg_id, prev_text = db.upsert_regulation(item)
-            if change_type == "UPDATED" and prev_text:
-                # 若为旧法规修订，补充新旧版本差异对比
-                ai_diff = analyzer.analyze_regulation(item, change_type="UPDATED", prev_text=prev_text)
-                db.update_analysis(
-                    reg_id=reg_id,
-                    title_zh=ai_diff["title_zh"],
-                    summary_zh=ai_diff["summary_zh"],
-                    impact_analysis=ai_diff["impact_analysis"],
-                    action_items=ai_diff["action_items"],
-                    diff_summary=ai_diff["diff_summary"],
-                )
+        top_title = items[0]["cn_title"][:35] if items else "本周暂未发现新增强制性法规"
+        payload = {
+            "touser": openid,
+            "template_id": template_id,
+            "url": report_url,
+            "data": {
+                "first": {"value": f"柬埔寨航空合规周报 ({period_str})"},
+                "keyword1": {"value": f"有效法规{stats['formal_regulations_count']}条 | P0预警{stats['p0_count']}条 | P1关注{stats['p1_count']}条"},
+                "keyword2": {"value": top_title},
+                "remark": {"value": "点击查看完整中文合规研判报告（已过滤导航页与重复通知）"},
+            },
+        }
+        res = requests.post(
+            f"https://api.weixin.qq.com/cgi-bin/message/template/send?access_token={access_token}",
+            json=payload,
+            timeout=10,
+        ).json()
+        print(f"[WeChat] Push result: {res}", flush=True)
+    except Exception as e:
+        print(f"[WeChat] Push error: {e}", flush=True)
 
-            if change_type in ("NEW", "UPDATED"):
-                new_or_updated += 1
-                print(f"[{change_type}][{priority}|{score}] {item['source_id']} - {item['title_zh'][:45]}")
 
-        print(f"本次巡检共抓取 {len(raw_items)} 条，过滤无关宣传新闻 {skipped_noise} 条，有效入库/更新 {new_or_updated} 条。")
+def main():
+    today = datetime.now()
+    week_start = today - timedelta(days=7)
+    period_str = f"{week_start.strftime('%Y-%m-%d')} 至 {today.strftime('%Y-%m-%d')}"
+    date_tag = today.strftime("%Y%m%d")
 
-    # 3. 先生成中文 HTML 合规专报，确保微信卡片点击后有最新报告可读
-    days_map = {"daily": 1, "weekly": 7, "monthly": 30, "all": 7}
-    lookback_days = days_map[args.mode]
-    since_iso = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"=== 启动柬埔寨航空合规监测 V2.0 | 监测周期: {period_str} ===", flush=True)
 
-    report_items = db.get_regulations_since(since_iso)
-    latest_health = db.get_latest_source_health()
+    fetcher = RegulatoryFetcher(lookback_days=7, max_items_per_source=8)
+    analyzer = RegulatoryAnalyzer()
+    history_keys = load_history_keys()
 
-    title_map = {
-        "daily": "柬埔寨法律法规动态与驻柬航司每日合规简报",
-        "weekly": "柬埔寨法律法规动态与驻柬航司合规周报",
-        "monthly": "柬埔寨法律法规动态与驻柬航司合规月报",
-        "all": "柬埔寨法律法规动态与驻柬航司合规专报",
-    }
-    report_path = generate_regulatory_html_report(
-        items=report_items,
-        health_logs=latest_health,
-        output_dir="docs/reg_reports",
-        report_title=title_map[args.mode],
-        period_label=f"最近 {lookback_days} 天动态汇总",
-    )
-    print(f"中文 HTML 合规专报已生成: {report_path}")
+    source_logs = []
+    raw_items = []
+    total_scanned = 0
 
-    # 4. 针对尚未推送的 P0/P1 高优先级法规推送微信卡片（卡片直链最新中文专报）
-    if args.mode in ("daily", "all"):
-        unalerted = db.get_unalerted_high_priority(priorities=("P0", "P1"))
-        if unalerted:
-            public_report_url = resolve_report_public_url()
-            pushed = send_wx_regulatory_alert(unalerted, report_url=public_report_url)
-            if pushed:
-                db.mark_alerts_sent([int(x["id"]) for x in unalerted])
-                print(f"已成功推送 {len(unalerted)} 条 P0/P1 高优法规微信预警。")
-        else:
-            print("暂无新增 P0/P1 高优先级未预警法规。")
+    for src in SOURCES:
+        res = fetcher.fetch_source(src)
+        source_logs.append(res)
+        total_scanned += res.get("raw_links_scanned", 0)
+        raw_items.extend(res.get("items", []))
+
+    unique_items, dup_count = deduplicate_items(raw_items, existing_keys=history_keys)
+    print(f"[Pipeline] 原始候选: {len(raw_items)} | 去重剔除: {dup_count} | 待AI研判: {len(unique_items)}", flush=True)
+
+    analyzed_items = []
+    for item in unique_items:
+        analysis = analyzer.analyze_item(item)
+        merged = {**item, **analysis}
+        # 剔除与航司完全无关且非正式法规的杂项新闻
+        if not merged.get("is_airline_relevant") and merged.get("priority") == "P3" and merged.get("doc_type") == "POLICY_NEWS":
+            continue
+        analyzed_items.append(merged)
+        history_keys.add(item["normalized_url"])
+
+    prio_order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    analyzed_items.sort(key=lambda x: prio_order.get(x.get("priority", "P3"), 9))
+
+    stats = compute_report_stats(source_logs, total_scanned, dup_count, analyzed_items)
+
+    html_latest = "reg_reports/latest.html"
+    html_dated = f"reg_reports/Cambodia_Compliance_Weekly_{date_tag}.html"
+    docx_dated = f"reg_reports/Cambodia_Compliance_Weekly_{date_tag}.docx"
+    xlsx_dated = f"reg_reports/Cambodia_Compliance_Ledger_{date_tag}.xlsx"
+
+    generate_html_report(html_latest, period_str, stats, source_logs, analyzed_items)
+    generate_html_report(html_dated, period_str, stats, source_logs, analyzed_items)
+    generate_word_report(docx_dated, period_str, stats, source_logs, analyzed_items)
+    generate_excel_ledger(xlsx_dated, period_str, analyzed_items)
+
+    save_history_keys(history_keys)
+    send_wechat_alert(period_str, stats, analyzed_items)
+
+    print("=== 报告生成完毕 ===", flush=True)
+    print(f"HTML: {html_latest}", flush=True)
+    print(f"Word: {docx_dated}", flush=True)
+    print(f"Excel: {xlsx_dated}", flush=True)
 
 
 if __name__ == "__main__":
