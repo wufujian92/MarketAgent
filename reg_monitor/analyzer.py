@@ -21,15 +21,16 @@ VALID_DOMAINS = [
 ]
 
 
-def _call_gemini(prompt: str) -> str:
-    if not GEMINI_API_KEY:
+def _call_gemini(prompt: str, api_key: str = "") -> str:
+    key = (api_key or GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")).strip()
+    if not key:
         raise RuntimeError("Missing GEMINI_API_KEY environment variable")
 
     models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
     last_err = None
 
     for model in models:
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -68,7 +69,7 @@ def _extract_json_array(raw_text: str):
     return json.loads(cleaned)
 
 
-def analyze_items(items: list) -> list:
+def analyze_items(items: list, api_key: str = "") -> list:
     if not items:
         return []
 
@@ -76,10 +77,10 @@ def analyze_items(items: list) -> list:
     for idx, item in enumerate(items):
         batch_input.append({
             "index": idx,
-            "source": item.get("source", ""),
+            "source": item.get("source") or item.get("source_name", ""),
             "default_domain": item.get("domain", "综合监管与政策动态"),
             "title": item.get("title", ""),
-            "content_snippet": (item.get("raw_text", "") or "")[:1200],
+            "content_snippet": (item.get("raw_text") or item.get("content") or "")[:1200],
         })
 
     prompt = f"""
@@ -118,7 +119,7 @@ def analyze_items(items: list) -> list:
 
     results = []
     try:
-        raw_response = _call_gemini(prompt)
+        raw_response = _call_gemini(prompt, api_key=api_key)
         parsed_list = _extract_json_array(raw_response)
         parsed_map = {entry["index"]: entry for entry in parsed_list if isinstance(entry, dict) and "index" in entry}
 
@@ -143,15 +144,26 @@ def analyze_items(items: list) -> list:
             else:
                 action_text = str(actions)
 
+            title_cn = ai.get("chinese_title") or item.get("title", "")
+            doc_num = ai.get("doc_number") or item.get("doc_number", "未标注文号")
+            summary = ai.get("summary", "")
+            impact = ai.get("impact", "")
+
             enriched = dict(item)
             enriched.update({
                 "priority": priority,
+                "severity": priority,
                 "domain": domain,
-                "doc_number": ai.get("doc_number") or item.get("doc_number", "未标注文号"),
-                "title_cn": ai.get("chinese_title") or item.get("title", ""),
-                "summary": ai.get("summary", ""),
-                "impact": ai.get("impact", ""),
+                "category": domain,
+                "doc_number": doc_num,
+                "title_cn": title_cn,
+                "chinese_title": title_cn,
+                "summary": summary,
+                "summary_cn": summary,
+                "impact": impact,
+                "airline_impact": impact,
                 "action": action_text,
+                "action_items": action_text,
             })
             results.append(enriched)
 
@@ -159,15 +171,39 @@ def analyze_items(items: list) -> list:
         print(f"[WARNING] Gemini regulatory analysis failed: {exc}")
         for item in items:
             fallback = dict(item)
+            err_msg = f"【AI接口异常，已降级展示原文标题】{item.get('title', '')}（错误详情：{str(exc)[:100]}）"
             fallback.update({
                 "priority": "P2",
+                "severity": "P2",
                 "title_cn": item.get("title", ""),
-                "summary": f"【AI接口异常，已降级展示原文标题】{item.get('title', '')}（错误详情：{str(exc)[:100]}）",
+                "chinese_title": item.get("title", ""),
+                "summary": err_msg,
+                "summary_cn": err_msg,
                 "impact": "请检查 GitHub Secrets 中的 GEMINI_API_KEY 配置与配额状态后重新运行工作流。",
+                "airline_impact": "请检查 GitHub Secrets 中的 GEMINI_API_KEY 配置与配额状态后重新运行工作流。",
                 "action": "1. 核查 GEMINI_API_KEY 有效性；2. 点击原链接查阅官方公文。",
+                "action_items": "1. 核查 GEMINI_API_KEY 有效性；2. 点击原链接查阅官方公文。",
             })
             results.append(fallback)
 
     priority_order = {"P0": 0, "P1": 1, "P2": 2}
     results.sort(key=lambda x: priority_order.get(x.get("priority", "P2"), 9))
     return results
+
+
+class RegulationAnalyzer:
+    def __init__(self, api_key: str = "", *args, **kwargs):
+        self.api_key = (api_key or GEMINI_API_KEY).strip()
+
+    def analyze(self, items: list, *args, **kwargs) -> list:
+        return analyze_items(items, api_key=self.api_key)
+
+    def analyze_items(self, items: list, *args, **kwargs) -> list:
+        return analyze_items(items, api_key=self.api_key)
+
+    def analyze_batch(self, items: list, *args, **kwargs) -> list:
+        return analyze_items(items, api_key=self.api_key)
+
+    def analyze_item(self, item: dict, *args, **kwargs) -> dict:
+        res = analyze_items([item], api_key=self.api_key)
+        return res[0] if res else None
