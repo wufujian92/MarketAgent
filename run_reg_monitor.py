@@ -32,7 +32,12 @@ def save_history_keys(keys):
 def send_wechat_alert(period,stats,items):
     appid=os.getenv("WX_APPID","").strip(); secret=os.getenv("WX_APPSECRET","").strip()
     openid=os.getenv("WX_OPENID","").strip(); template=os.getenv("WX_TEMPLATE_ID","").strip()
-    url=os.getenv("REG_REPORT_URL","https://wufujian92.github.io/MarketAgent/reg_reports/latest.html").strip()
+    default_url = "https://wufujian92.github.io/MarketAgent/reg_reports/latest.html"
+    url = os.getenv("REG_REPORT_URL", "").strip() or default_url
+
+    if not url.startswith("https://"):
+        raise ValueError(f"报告跳转链接无效：{url}")
+
     if not all((appid,secret,openid,template)):
         print("[WeChat] 推送凭据未配置，跳过推送。",flush=True); return
     try:
