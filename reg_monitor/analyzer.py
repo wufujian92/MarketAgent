@@ -1,212 +1,173 @@
-"""
-柬埔寨航空法规智能监测系统 - 12大监管域分级评分、非法规噪音过滤与 AI 深度合规比对模块
-"""
-
-import json
 import os
-import re
-from typing import Any, Dict, Optional, Tuple
-
+import json
+import time
 import requests
 
-from .config import DOMAIN_DEFINITIONS, PRIORITY_THRESHOLDS
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
-
-# 明确的行政宣传/非法规噪音词（如抽奖、礼节性会见、运动会、招聘等）
-NOISE_TERMS = [
-    "lucky draw", "lottery", "វិក្កយបត្រនាំសំណាង", "ចាប់ឆ្នោត",
-    "courtesy call", "paid a courtesy", "congratulates", "congratulatory",
-    "sports tournament", "football match", "blood donation", "charity",
-    "tree planting", "ribbon cutting", "inauguration ceremony", "workshop opening",
-    "job vacancy", "recruitment", "tender notice", "procurement notice",
-]
-
-# 强法律/规章公文特征词
-REGULATORY_SIGNAL_TERMS = [
-    "law on", "royal decree", "sub-decree", "anukret", "prakas", "circular",
-    "notification", "instruction", "directive", "decision no", "regulation",
-    "policy", "guideline", "order no", "proclamation", "agreement", "mou",
-    "amendment", "tax", "withholding", "vat", "customs", "tariff", "visa",
-    "immigration", "e-arrival", "air operator", "traffic right", "aviation",
-    "safety", "security", "labor", "labour", "minimum wage", "nssf", "work permit",
-    "penalty", "fine", "compliance", "mandatory", "effective", "prohibited",
-    "ច្បាប់", "ព្រះរាជក្រឹត្យ", "អនុក្រឹត្យ", "ប្រកាស", "សារាចរ", "សេចក្តីជូនដំណឹង", "សេចក្តីណែនាំ",
+VALID_DOMAINS = [
+    "航权时刻与外航运营许可",
+    "航空安全与安保适航",
+    "机场运行与航务收费",
+    "出入境边检与签证政策",
+    "海关清关与航材货运",
+    "税务申报与财政法规",
+    "外汇管制与跨境结算",
+    "劳工用工与外籍雇员许可",
+    "旅客权益与数据隐私",
+    "外商投资与公司注册",
+    "公共卫生与检疫要求",
+    "综合监管与政策动态",
 ]
 
 
-class RegulationAnalyzer:
-    def __init__(self, api_key: Optional[str] = None, model: str = "gemini-2.5-flash"):
-        self.api_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
-        self.model = model
+def _call_gemini(prompt: str) -> str:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable")
 
-    def is_actual_regulation(self, item: Dict[str, Any]) -> Tuple[bool, str]:
-        """
-        前置过滤：识别并剔除抽奖、礼节性新闻、纯宣传活动等非法律法规条目。
-        返回: (是否为有效法规/政策动态, 过滤原因说明)
-        """
-        title = (item.get("title_orig") or "").lower()
-        body = (item.get("raw_text") or "")[:3000].lower()
-        combined = f"{title} {body}"
+    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    last_err = None
 
-        for noise in NOISE_TERMS:
-            if noise in combined:
-                return False, f"命中非法规噪音词: {noise}"
-
-        has_signal = any(sig in combined for sig in REGULATORY_SIGNAL_TERMS)
-        if not has_signal:
-            return False, "缺乏法规/规章/政策指令特征词"
-
-        return True, "通过法规特征校验"
-
-    def classify_and_score(self, item: Dict[str, Any]) -> Tuple[str, str, str, int]:
-        """
-        基于 12 大监管域关键词与公文效力级别进行规则匹配与风险打分。
-        返回: (domain_id, domain_name, priority ['P0'|'P1'|'P2'|'P3'], score)
-        """
-        title = (item.get("title_orig") or "").lower()
-        body = (item.get("raw_text") or "")[:4000].lower()
-        combined = f"{title} {body}"
-
-        best_domain_id = item.get("default_domain") or "GENERAL"
-        best_domain_name = "综合监管与政策动态"
-        best_hits = 0
-        base_weight = 45
-
-        for d_id, d_cfg in DOMAIN_DEFINITIONS.items():
-            keywords = d_cfg.get("keywords", [])
-            hits = sum(1 for kw in keywords if kw.lower() in combined)
-            if hits > best_hits:
-                best_hits = hits
-                best_domain_id = d_id
-                best_domain_name = d_cfg.get("name", d_id)
-                base_weight = int(d_cfg.get("base_score", 50))
-            elif d_id == best_domain_id and best_hits == 0:
-                best_domain_name = d_cfg.get("name", d_id)
-                base_weight = int(d_cfg.get("base_score", 50))
-
-        # 基础分保守起算，避免普通网页信息直接虚高触发 P1
-        score = min(base_weight, 62) + min(best_hits * 5, 20)
-
-        formal_doc_terms = [
-            "royal decree", "sub-decree", "anukret", "prakas", "circular",
-            "instruction", "notification", "mandatory", "effective immediately",
-            "penalty", "fine", "suspension", "prohibited", "air operator",
-            "foreign airline", "withholding tax", "minimum wage", "nssf",
-            "passenger service charge", "e-arrival", "visa",
-        ]
-        for term in formal_doc_terms:
-            if term in title:
-                score += 7
-            elif term in body:
-                score += 2
-
-        score = min(max(score, 10), 100)
-
-        if score >= PRIORITY_THRESHOLDS.get("P0", 85):
-            priority = "P0"
-        elif score >= PRIORITY_THRESHOLDS.get("P1", 70):
-            priority = "P1"
-        elif score >= PRIORITY_THRESHOLDS.get("P2", 50):
-            priority = "P2"
-        else:
-            priority = "P3"
-
-        return best_domain_id, best_domain_name, priority, score
-
-    def _call_gemini(self, prompt: str) -> Optional[Dict[str, Any]]:
-        if not self.api_key:
-            return None
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
-        )
+    for model in models:
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
-                "temperature": 0.15,
-                "maxOutputTokens": 1400,
+                "temperature": 0.2,
                 "responseMimeType": "application/json",
             },
         }
-        try:
-            resp = requests.post(url, json=payload, timeout=55)
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            text = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-            )
-            if not text:
-                return None
-            clean_json = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-            return json.loads(clean_json)
-        except Exception:
-            return None
+        for attempt in range(3):
+            try:
+                resp = requests.post(endpoint, json=payload, timeout=60)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    candidates = data.get("candidates", [])
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        if parts and "text" in parts[0]:
+                            return parts[0]["text"]
+                last_err = f"{model} HTTP {resp.status_code}: {resp.text[:200]}"
+                if resp.status_code in (429, 500, 502, 503):
+                    time.sleep(2 ** attempt)
+                    continue
+                break
+            except Exception as exc:
+                last_err = str(exc)
+                time.sleep(1)
 
-    def analyze_regulation(
-        self,
-        item: Dict[str, Any],
-        change_type: str,
-        prev_text: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """
-        调用 Gemini 进行二次真实性甄别（排除抽奖/花边新闻）+ 中文译文生成 + 驻柬航司影响评估。
-        """
-        title_orig = item.get("title_orig", "")
-        source_name = item.get("source_name", "")
-        domain_name = item.get("domain_name", "")
-        raw_text = (item.get("raw_text") or title_orig)[:5500]
+    raise RuntimeError(f"Gemini API call failed: {last_err}")
 
-        diff_section = ""
-        if change_type == "UPDATED" and prev_text:
-            diff_section = f"""
-【历史旧版原文片段】
-{prev_text[:2500]}
 
-请额外对比新版与旧版的核心差异（如税率、期限、罚款金额、适用范围或申报流程的变化），填入 diff_summary 字段。
+def _extract_json_array(raw_text: str):
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+    return json.loads(cleaned)
+
+
+def analyze_items(items: list) -> list:
+    if not items:
+        return []
+
+    batch_input = []
+    for idx, item in enumerate(items):
+        batch_input.append({
+            "index": idx,
+            "source": item.get("source", ""),
+            "default_domain": item.get("domain", "综合监管与政策动态"),
+            "title": item.get("title", ""),
+            "content_snippet": (item.get("raw_text", "") or "")[:1200],
+        })
+
+    prompt = f"""
+你是中国国际航空（Air China）金边营业部的航空合规与法律分析专家。
+请审查以下从柬埔寨政府部门网站抓取的条目列表，完成严格筛选、中文翻译与驻柬航司合规评估。
+
+【严格过滤规则】
+1. 必须剔除（将 is_relevant 设为 false）：
+   - 网站栏目导航词、联系方式、隐私声明、电子门户首页链接；
+   - 税务抽奖活动（如 Lucky Receipt 发票抽奖）、慈善捐赠、礼节性会见、体育赛事、节日庆典；
+   - 常规培训班招生通知（Training Course）、研讨会报名通知（不涉及强制性法规修订的）；
+   - 与外资企业或航空运营完全无关的纯内政新闻。
+2. 仅保留（将 is_relevant 设为 true）：
+   - 正式法令（Sub-Decree）、部级规章（Prakas）、通告（Notification）、指令（Instruction）、通函（Circular）或实质性政策/税率/海关/民航/劳工/外汇监管变更。
+
+【风险等级严格标准（严禁泛滥标为 P0）】
+- P0（紧急预警）：仅限已经生效或即将生效、直接影响外航航权时刻、航空安全适航、税率/申报规则变更、出入境签证/边检强制新规、海关查验新规、外汇管制或外籍员工劳工证强制合规要求，且不遵守将导致罚款或停飞的硬性法规。
+- P1（重点关注）：与航司运营、财务税务、劳动用工或跨境结算间接相关，需要业务部门评估适配的政策调整或指引。
+- P2（常规跟踪）：一般性监管动态、宏观经济或行业常规公告，仅需存档知悉。
+
+【输出格式要求】
+请返回一个 JSON 数组，每个元素对应输入的一条记录，包含以下字段：
+- "index": 整数，与输入 index 一致
+- "is_relevant": 布尔值（true 或 false）
+- "priority": 字符串，只能是 "P0"、"P1" 或 "P2"
+- "domain": 字符串，从以下12个领域中选择最贴切的一个：{json.dumps(VALID_DOMAINS, ensure_ascii=False)}
+- "doc_number": 字符串，提取文号（如 Prakas No. 123），无则填 "未标注文号"
+- "chinese_title": 字符串，准确流畅的中文标题
+- "summary": 字符串，100-180字中文译述与核心条款提炼（必须基于原文真实内容翻译提炼，严禁输出模板套话）
+- "impact": 字符串，针对驻柬航司营业部（财务税务、地面运行、航务、客货运、人事合规）的具体影响评估
+- "action_items": 字符串列表，2-3条具体可执行的合规应对建议
+
+待分析数据：
+{json.dumps(batch_input, ensure_ascii=False)}
 """
 
-        prompt = f"""你是中国国际航空（Air China）金边营业部的航空法律与驻柬合规专家。
-请审查以下从柬埔寨官方渠道抓取的内容，输出严格的 JSON 对象，包含以下 6 个字段：
-1. "is_regulatory": 布尔值（true 或 false）。只有当内容属于【法律法规、王令、次法令、部颁规章(Prakas)、官方通告/指令、税务/海关/劳工/社保/出入境/民航监管政策】时才设为 true；如果是抽奖活动、礼节性会见、运动会、纯粹宣传花边新闻，必须设为 false！
-2. "title_zh": 准确、专业的中文法规/公文译名（若原文为高棉语或英语，请完整翻译为规范中文）
-3. "summary_zh": 120字以内的核心条款中文译述（明确发文机构、文号/日期、核心规定要求）
-4. "impact_analysis": 针对驻柬外资航空公司营业部（涉及航权时刻、民航安保、税务申报、外籍与本地员工劳工社保、旅客出入境、航材清关等）的具体业务与合规风险评估（120字以内）
-5. "action_items": 建议营业部采取的具体核查或应对行动清单（分点简述，100字以内）
-6. "diff_summary": 如果是法规修订（UPDATED），简述新旧条文核心变更点；如果是首次收录（NEW），填写"首次收录，无历史修订对比"
+    results = []
+    try:
+        raw_response = _call_gemini(prompt)
+        parsed_list = _extract_json_array(raw_response)
+        parsed_map = {entry["index"]: entry for entry in parsed_list if isinstance(entry, dict) and "index" in entry}
 
-【信源机构】{source_name}
-【所属监管域】{domain_name}
-【变更状态】{change_type}
-【原始标题】{title_orig}
-【正文节选（可能含高棉语/英语）】
-{raw_text}
-{diff_section}
-"""
-        ai_res = self._call_gemini(prompt)
-        if isinstance(ai_res, dict) and "is_regulatory" in ai_res:
-            return {
-                "is_regulatory": bool(ai_res.get("is_regulatory", True)),
-                "title_zh": str(ai_res.get("title_zh", title_orig))[:300],
-                "summary_zh": str(ai_res.get("summary_zh", ""))[:800],
-                "impact_analysis": str(ai_res.get("impact_analysis", ""))[:800],
-                "action_items": str(ai_res.get("action_items", ""))[:800],
-                "diff_summary": str(ai_res.get("diff_summary", ""))[:600],
-            }
+        for idx, item in enumerate(items):
+            ai = parsed_map.get(idx)
+            if not ai:
+                continue
+            if not ai.get("is_relevant", False):
+                continue
 
-        fallback_diff = (
-            "检测到官网原文内容发生变更，建议人工比对附件 PDF。"
-            if change_type == "UPDATED"
-            else "首次收录，暂无历史修订对比。"
-        )
-        return {
-            "is_regulatory": True,
-            "title_zh": title_orig,
-            "summary_zh": f"来源：{source_name}（{domain_name}）。已捕获原文内容，点击报告内原文链接可查阅完整公文。",
-            "impact_analysis": f"涉及【{domain_name}】监管领域，建议相关业务岗评估对驻柬营业部日常运营的适用性。",
-            "action_items": "1. 查阅原始公文确认生效日期；2. 核对现行内部操作流程是否需要同步调整。",
-            "diff_summary": fallback_diff,
-        }
+            priority = ai.get("priority", "P2")
+            if priority not in ("P0", "P1", "P2"):
+                priority = "P2"
+
+            domain = ai.get("domain", item.get("domain", "综合监管与政策动态"))
+            if domain not in VALID_DOMAINS:
+                domain = item.get("domain", "综合监管与政策动态")
+
+            actions = ai.get("action_items") or []
+            if isinstance(actions, list):
+                action_text = " ".join(f"{i+1}. {a}" for i, a in enumerate(actions))
+            else:
+                action_text = str(actions)
+
+            enriched = dict(item)
+            enriched.update({
+                "priority": priority,
+                "domain": domain,
+                "doc_number": ai.get("doc_number") or item.get("doc_number", "未标注文号"),
+                "title_cn": ai.get("chinese_title") or item.get("title", ""),
+                "summary": ai.get("summary", ""),
+                "impact": ai.get("impact", ""),
+                "action": action_text,
+            })
+            results.append(enriched)
+
+    except Exception as exc:
+        print(f"[WARNING] Gemini regulatory analysis failed: {exc}")
+        for item in items:
+            fallback = dict(item)
+            fallback.update({
+                "priority": "P2",
+                "title_cn": item.get("title", ""),
+                "summary": f"【AI接口异常，已降级展示原文标题】{item.get('title', '')}（错误详情：{str(exc)[:100]}）",
+                "impact": "请检查 GitHub Secrets 中的 GEMINI_API_KEY 配置与配额状态后重新运行工作流。",
+                "action": "1. 核查 GEMINI_API_KEY 有效性；2. 点击原链接查阅官方公文。",
+            })
+            results.append(fallback)
+
+    priority_order = {"P0": 0, "P1": 1, "P2": 2}
+    results.sort(key=lambda x: priority_order.get(x.get("priority", "P2"), 9))
+    return results
