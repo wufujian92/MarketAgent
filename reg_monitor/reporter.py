@@ -285,7 +285,7 @@ def generate_regulatory_html_report(
 <div class="container">
   <div class="header">
     <h1>🛡️ {html.escape(report_title)}</h1>
-    <div class="sub">监测周期：{html.escape(period_label)} &nbsp;|&nbsp; 生成时间：{generated_at} &nbsp;|&nbsp; 国航金边营业部合规监测</div>
+    <div class="sub">监测周期：{html.escape(period_label)} &nbsp;|&nbsp; 生成时间：{generated_at} &nbsp;|&nbsp; 柬埔寨法律法规监测</div>
   </div>
   {alert_banner_html}
   <div class="kpi-grid">
