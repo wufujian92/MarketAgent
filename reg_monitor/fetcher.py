@@ -244,8 +244,11 @@ class RegulationFetcher:
                         detail_text = fetch_article_detail(full_url) or title
                         content_hash = hashlib.sha256(f"{title}|{detail_text}".encode("utf-8")).hexdigest()
                         doc_num = extract_doc_number(title)
+                        key_seed = f"{src['source_id']}:{doc_num or full_url}"
+                        reg_key = hashlib.sha256(key_seed.encode("utf-8")).hexdigest()[:24]
 
                         src_items.append({
+                            "reg_key": reg_key,
                             "source_id": src["source_id"],
                             "source_name": src["source_name"],
                             "domain_id": src["domain_id"],
