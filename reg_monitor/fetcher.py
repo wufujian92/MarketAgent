@@ -181,11 +181,15 @@ def fetch_all_sources():
         src_items = []
         status = "OK"
         note = "-"
+        http_code = 200
+        last_url = src["urls"][0]
         base_domain = urlparse(src["urls"][0]).netloc.replace("www.", "")
 
         for page_url in src["urls"]:
+            last_url = page_url
             try:
                 resp = requests.get(page_url, headers=HEADERS, timeout=20, verify=False)
+                http_code = resp.status_code
                 if resp.status_code == 403:
                     status = "WAF_BLOCKED"
                     note = "触发防火墙拦截 (HTTP 403)"
@@ -236,10 +240,12 @@ def fetch_all_sources():
             except Exception as exc:
                 if not src_items:
                     status = "ERROR"
+                    http_code = 0
                     note = str(exc)[:180]
 
         if src_items:
             status = "OK"
+            http_code = 200
             note = "-"
 
         items.extend(src_items)
@@ -249,11 +255,16 @@ def fetch_all_sources():
             "source": src["name"],
             "source_name": src["name"],
             "name": src["name"],
+            "url": last_url,
             "status": status,
+            "http_code": http_code,
+            "status_code": http_code,
             "count": len(src_items),
             "items_count": len(src_items),
+            "fetched_count": len(src_items),
             "note": note,
             "message": note,
+            "error_msg": "" if status == "OK" else note,
             "error": "" if status == "OK" else note,
         })
 
