@@ -244,11 +244,17 @@ def fetch_all_sources():
 
         items.extend(src_items)
         source_status.append({
+            "source_id": src["id"],
+            "id": src["id"],
             "source": src["name"],
             "source_name": src["name"],
+            "name": src["name"],
             "status": status,
             "count": len(src_items),
+            "items_count": len(src_items),
             "note": note,
+            "message": note,
+            "error": "" if status == "OK" else note,
         })
 
     return items, source_status
