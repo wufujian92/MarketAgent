@@ -220,11 +220,13 @@ def fetch_all_sources():
                     src_items.append({
                         "source_id": src["id"],
                         "source": src["name"],
+                        "source_name": src["name"],
                         "domain": src["domain"],
                         "doc_number": extract_doc_number(title),
                         "title": title,
                         "url": full_url,
                         "raw_text": detail_text or title,
+                        "content": detail_text or title,
                         "is_new": True,
                     })
 
@@ -243,6 +245,7 @@ def fetch_all_sources():
         items.extend(src_items)
         source_status.append({
             "source": src["name"],
+            "source_name": src["name"],
             "status": status,
             "count": len(src_items),
             "note": note,
@@ -251,8 +254,12 @@ def fetch_all_sources():
     return items, source_status
 
 
-if __name__ == "__main__":
-    fetched_items, statuses = fetch_all_sources()
-    print(f"Total filtered items: {len(fetched_items)}")
-    for s in statuses:
-        print(s)
+class RegulationFetcher:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def fetch_all(self, *args, **kwargs):
+        return fetch_all_sources()
+
+    def run(self, *args, **kwargs):
+        return fetch_all_sources()
