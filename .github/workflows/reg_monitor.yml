@@ -2,14 +2,16 @@ name: 柬埔寨航空业法律法规监测
 
 on:
   schedule:
-    # 每日 09:30 柬埔寨时间 (UTC+7) = 02:30 UTC，错开 09:00 日报高峰
+    # 1. 每日 09:30 柬埔寨时间 (UTC+7) = 02:30 UTC：日常巡检本周最新法规与高优预警
     - cron: "30 2 * * *"
+    # 2. 每周三 14:00 柬埔寨时间 (UTC+7) = 07:00 UTC：准时生成合规周报/月末周三生成月报并推送
+    - cron: "0 7 * * 3"
   workflow_dispatch:
     inputs:
       mode:
-        description: "运行模式 (daily / weekly / monthly / all)"
+        description: "运行模式 (weekly=本周最新 / monthly=本月最新)"
         required: false
-        default: "all"
+        default: "weekly"
 
 permissions:
   contents: write
@@ -31,6 +33,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install pypdf python-docx openpyxl beautifulsoup4 requests python-dotenv
 
       - name: Run Regulatory Intelligence Monitor
         env:
@@ -41,20 +44,29 @@ jobs:
           WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
           GITHUB_PAGES_URL: ${{ secrets.GITHUB_PAGES_URL }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'all' }}"
-          # 若为周三（UTC 周三对应柬埔寨周三）自动运行 weekly 汇总模式
+          MODE="${{ github.event.inputs.mode || 'weekly' }}"
+          DAYS=7
+          # 判断是否为每月最后一周的周三（当天+7天跨入下个月），自动切换为月报模式
           if [ "${{ github.event_name }}" = "schedule" ] && [ "$(date -u +%u)" = "3" ]; then
-            MODE="weekly"
+            NEXT_WEEK_MONTH=$(date -u -d "+7 days" +%m)
+            CURR_MONTH=$(date -u +%m)
+            if [ "$NEXT_WEEK_MONTH" != "$CURR_MONTH" ]; then
+              MODE="monthly"
+              DAYS=30
+            else
+              MODE="weekly"
+              DAYS=7
+            fi
           fi
-          python run_reg_monitor.py --mode "$MODE" --limit 10
+          python run_reg_monitor.py --mode "$MODE" --days "$DAYS" --limit 8
 
-      - name: Commit SQLite database and HTML reports
+      - name: Commit SQLite database, HTML, Word and Excel reports
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add data/regulations.db docs/reg_reports/
           if ! git diff --staged --quiet; then
-            git commit -m "chore(reg-monitor): update regulations db and compliance report"
+            git commit -m "chore(reg-monitor): update regulations db and compliance reports"
             git push
           else
             echo "No changes to commit."
