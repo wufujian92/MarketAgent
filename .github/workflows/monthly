@@ -1,0 +1,127 @@
+name: 柬埔寨市场月报（独立任务）
+
+on:
+  schedule:
+    # GitHub Cron 无法直接表达“每月最后一个周四”，
+    # 因此每周四 UTC 03:00（柬埔寨时间 UTC+7 上午 10:00）触发，再由 check-monthly 判断是否为当月最后一个周四且当月未推送。
+    - cron: '0 3 * * 4'
+  workflow_dispatch:
+    inputs:
+      force_month:
+        description: '测试专用：忽略日期判断强制生成月报'
+        required: false
+        default: false
+        type: boolean
+      skip_notify:
+        description: '仅生成月报与Word/Excel，跳过微信推送（测试用）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+# 独立并发组：与日报、周报完全解耦，互不阻断
+concurrency:
+  group: "marketagent-monthly"
+  cancel-in-progress: false
+
+jobs:
+  monthly-report:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install requests feedparser openai python-dotenv python-docx openpyxl
+          fi
+
+      - name: Step 0 - Check if today is the last Thursday of the month (KHT)
+        id: check
+        run: |
+          if [ "${{ github.event.inputs.force_month }}" = "true" ]; then
+            python run_periodic.py check-monthly --force-month
+          else
+            python run_periodic.py check-monthly
+          fi
+
+      - name: Step 1 - Build monthly report (reuse daily JSON database)
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ "${{ github.event.inputs.force_month }}" = "true" ]; then
+            python run_periodic.py build --mode monthly --force-month
+          else
+            python run_periodic.py build --mode monthly
+          fi
+
+      - name: Step 2 - Commit and push monthly reports
+        if: steps.check.outputs.should_run == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f reports/monthly_*.json reports/monthly_*.docx reports/monthly_*.xlsx reports/latest_monthly.json reports/latest_periodic.json docs/periodic/
+          git diff --staged --quiet || git commit -m "chore: update monthly market report (Last Thu 10:00 KHT)"
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin main || true
+            git push && break
+            sleep 5
+          done
+
+      - name: Setup Pages
+        if: steps.check.outputs.should_run == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        if: steps.check.outputs.should_run == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: 'docs/'
+
+      - name: Step 2.5 - Deploy to GitHub Pages
+        if: steps.check.outputs.should_run == 'true'
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Step 3 - Send WeChat monthly card
+        if: steps.check.outputs.should_run == 'true' && github.event.inputs.skip_notify != 'true'
+        env:
+          WX_APPID: ${{ secrets.WX_APPID }}
+          WX_APPSECRET: ${{ secrets.WX_APPSECRET }}
+          WX_OPENID: ${{ secrets.WX_OPENID }}
+          WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
+        run: python run_periodic.py notify --mode monthly
+
+      - name: Step 4 - Record monthly push log (prevent duplicate send)
+        if: always() && steps.check.outputs.should_run == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f reports/periodic_push_log.json ]; then
+            git add -f reports/periodic_push_log.json
+            git diff --staged --quiet || git commit -m "chore: record monthly WeChat push log"
+            for i in 1 2 3; do
+              git pull --rebase --autostash origin main || true
+              git push && break
+              sleep 5
+            done
+          fi
