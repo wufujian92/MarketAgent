@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-MarketAgent - 柬埔寨航空及市场周报 / 月报独立引擎（六大固定监测板块版）
+MarketAgent - 柬埔寨航空及市场周报 / 月报独立引擎
 Commands:
-  python run_periodic.py build                    # 生成本周周报（月末最后一个周三同步生成阶段性月报）
-  python run_periodic.py notify                   # 推送本周周报（月末最后一个周三分两张卡片推送周报+月报）
-  python run_periodic.py all                      # 生成并立即推送
-  python run_periodic.py build --force-month      # 强制同时生成周报与月报
-  python run_periodic.py build --date 2026-12-30  # 模拟指定日期运行
-  python run_periodic.py notify --force           # 忽略当日已推送记录，强制重新发送微信卡片
+  python run_periodic.py build --mode weekly            # 仅生成周报（每周四 09:00 KHT）
+  python run_periodic.py notify --mode weekly           # 仅推送周报
+  python run_periodic.py build --mode monthly           # 仅生成月报（每月最后一个周四 10:00 KHT）
+  python run_periodic.py notify --mode monthly          # 仅推送月报（按 YYYY-MM 去重，确保每月只推一次）
+  python run_periodic.py check-monthly                  # 判断目标日期是否为当月最后一个周四且当月未推送
+  python run_periodic.py build | notify | all [--mode weekly|monthly|auto] [--force-month] [--force] [--date YYYY-MM-DD]
 """
 
 from __future__ import annotations
@@ -38,6 +38,34 @@ from openpyxl.utils import get_column_letter
 
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
+
+
+def _load_env_file(env_path: Path | None = None) -> None:
+    """支持本地运行从 .env 读取环境变量（不覆盖已存在的系统环境变量，绝不打印密钥）。"""
+    path = env_path or (BASE_DIR / ".env")
+    if not path.exists():
+        return
+    try:
+        from dotenv import load_dotenv  # type: ignore
+        load_dotenv(dotenv_path=path, override=False)
+        return
+    except Exception:
+        pass
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception:
+        pass
+
+
+_load_env_file()
 
 REPORTS_DIR = BASE_DIR / "reports"
 DOCS_DIR = BASE_DIR / "docs"
@@ -120,7 +148,29 @@ def parse_target_date(argv: list[str]) -> date:
     return NOW_KH.date()
 
 
+def parse_mode(argv: list[str]) -> str:
+    for i, arg in enumerate(argv):
+        if arg == "--mode" and i + 1 < len(argv):
+            val = argv[i + 1].strip().lower()
+            if val in {"weekly", "monthly", "auto"}:
+                return val
+        if arg.startswith("--mode="):
+            val = arg.split("=", 1)[1].strip().lower()
+            if val in {"weekly", "monthly", "auto"}:
+                return val
+    return "auto"
+
+
+def is_last_thursday_of_month(target_date: date) -> bool:
+    """判断 target_date 是否为当月最后一个周四（weekday()==3）。"""
+    if target_date.weekday() != 3:
+        return False
+    days_in_month = calendar.monthrange(target_date.year, target_date.month)[1]
+    return (target_date.day + 7) > days_in_month
+
+
 def is_last_wednesday_of_month(target_date: date) -> bool:
+    """保留历史函数名以兼容旧脚本调用，实际判断已升级为最后一个周四规则请在外部使用 is_last_thursday_of_month。"""
     if target_date.weekday() != 2:
         return False
     days_in_month = calendar.monthrange(target_date.year, target_date.month)[1]
@@ -470,25 +520,35 @@ def generate_periodic_analysis(report_type: str, agg: dict[str, Any]) -> str:
         for p in agg["policies_analysis"][:18]
     ) or "本周期暂无新增第6板块结构化合规政策记录"
 
+    focus_guidance = (
+        "请重点提炼当月市场趋势演进、供需与客流变化、政策法规落地进展、核心航司竞争格局（海航、东航、南航、厦航及选择性监测柬国航/柬埔寨航空/春秋航空等）与经营策略建议，严禁简单复制或罗列日报原文！"
+        if is_monthly
+        else "请重点汇总本周重要市场动态、新出台/修订的政策法规、航空竞争动态（海航、东航、南航、厦航及选择性监测柬国航/柬埔寨航空/春秋航空等）与经营影响分析，严禁简单复制或罗列日报原文！"
+    )
+
     prompt = f"""
-你是中国国际航空驻金边营业部的资深市场分析人员。请基于已归档的历史日报数据（六大固定监测板块），撰写内部市场{period_label}综合研判。
+你是中国国际航空驻金边营业部的资深市场分析人员。请基于已归档的历史日报数据（六大监测板块），撰写内部市场{period_label}综合研判。
 统计区间：{agg['start_date']} 至 {agg['end_date']}（共 {agg['total_days']} 天，已归档 {agg['available_days']} 天）。
 数据完整性说明：{missing_note}
+
+【核心写作导向】
+{focus_guidance}
 
 【硬性纪律】
 1. 只能基于下方提供的已归档事件撰写，严禁编造任何未列出的航班、班次、票价、参与人数、增长百分比或政策；缺失日期不得当作“零新闻”或脑补。
 2. 只输出以下七个部分，不要添加大标题或落款日期；全文控制在 {word_limit} 个汉字以内，短句分条，关键结论、航司、航线与风险使用**加粗**。
-3. 航司与机场规范：统一写**国航金边—北京航线**、**深航金边—深圳航线**、**海南航空海口—金边航线**、**德崇国际机场**（严禁写TIA或CA KTI—PEK）。
-4. 第5板块必须区分①已公布实际数据/②主办方预测数据/③AI推测，并保留置信度标注。
+3. 航司与机场规范：统一写**国航金边—北京航线**、**深航金边—深圳航线**、**海航海口—金边航线**（海航统一使用简称“海航”）、**德崇国际机场**（严禁写TIA或CA KTI—PEK）。
+4. 第5板块必须区分①已公布实际数据/②主办方预测数据/③AI推测，并保留置信度标注；已结束活动不得作为未来活动预测。
 5. 第6板块必须准确引用7类法定状态，严禁把“官方信息尚未核实”或“政策草案/征求意见稿”写成“已正式生效”。
 6. 第七部分行动建议直接用“1. 2. 3. 4.”编号列出具体业务动作，不要在开头写“建议：”二字。
 
 **一、本周期宏观经贸与出入境政策趋势**
 **二、柬埔寨民航与机场运行动态**
 **三、同业航司与渠道竞争格局**
-**四、重要会议会展及节庆活动预测汇总（第5板块）**
-总结重点活动分布、机场（德崇国际机场/暹粒吴哥机场/西哈努克机场）阶段性高峰窗口、团队客源与营销关注点，注明数据性质与置信度。
-**五、法律法规与12大合规领域监测汇总（第6板块）**
+重点覆盖海航、东航、南航、厦航，并结合实际新闻动态分析柬国航、柬埔寨航空、春秋航空等航司及渠道竞争，不得只关注单一竞争对手。
+**四、重要会议会展及节庆活动预测汇总**
+总结未来重点活动分布、机场（德崇国际机场/暹粒吴哥机场/西哈努克机场）阶段性高峰窗口、团队客源与营销关注点，注明数据性质与置信度。
+**五、法律法规与12大合规领域监测汇总**
 按领域与政策状态归纳影响营业部的重点政策，单独突出“需调整业务流程”或“需营业部采取行动”的条目及核实状态。
 **六、对国航金边—北京线与深航金边—深圳线的阶段性影响评估**
 分条评估**客运市场**、**收益与价格压力**、**航线竞争格局**、**航空货运**及**核心机会与风险**。
@@ -506,7 +566,7 @@ def generate_periodic_analysis(report_type: str, agg: dict[str, Any]) -> str:
 """
     try:
         res = gemini_generate(prompt, timeout=90)
-        return clean_markdown_symbols(res) if res else "AI未生成综合研判。"
+        return clean_markdown_symbols(res).replace("海南航空", "海航") if res else "AI未生成综合研判。"
     except Exception as exc:
         safe_err = re.sub(r"(key=)[^&\s\"']+", r"\1***", str(exc))
         if GEMINI_KEY:
@@ -1204,8 +1264,8 @@ li{{margin:8px 0}} a{{color:#145da0;text-decoration:none}}
 </head>
 <body>
 <p><a href="../index.html">← 返回每日市场动态首页</a></p>
-<h1>柬埔寨航空及市场周报 / 月报归档（六大固定板块）</h1>
-<p>更新机制：每周三 14:00（柬埔寨时间）自动生成周报；每月最后一个周三 14:00 同步生成当月阶段性月报。</p>
+<h1>柬埔寨航空及市场周报 / 月报归档</h1>
+<p>更新机制：每周四 09:00（柬埔寨时间）独立生成并推送周报；每月最后一个周四 10:00（柬埔寨时间）独立生成并推送当月阶段性月报（共用日报已采集原始数据）。</p>
 <h2>月度阶段性报告归档</h2>
 <ul>{''.join(monthly_links) if monthly_links else '<li>暂无月报归档</li>'}</ul>
 <h2>每周市场周报归档</h2>
@@ -1285,31 +1345,86 @@ def build_single_periodic(
     return payload
 
 
-def build(target_date: date, force_month: bool = False) -> None:
+def _manifest_path_for_mode(mode: str) -> Path:
+    if mode == "weekly":
+        return REPORTS_DIR / "latest_weekly.json"
+    if mode == "monthly":
+        return REPORTS_DIR / "latest_monthly.json"
+    return REPORTS_DIR / "latest_periodic.json"
+
+
+def _monthly_push_key(target_date: date) -> str:
+    end_date = target_date - timedelta(days=1)
+    return f"monthly_{end_date.strftime('%Y-%m')}"
+
+
+def is_monthly_due(target_date: date, force: bool = False) -> tuple[bool, str]:
+    """判断目标日期是否应执行月报任务：必须是当月最后一个周四，且当月尚未推送过。"""
+    if not is_last_thursday_of_month(target_date):
+        return False, f"{target_date.isoformat()} 不是本月最后一个周四，跳过月报。"
+    push_log = _load_push_log()
+    month_key = _monthly_push_key(target_date)
+    if not force and push_log.get(month_key):
+        return False, f"当月月报（{month_key}）已推送过，跳过重复执行。"
+    return True, f"{target_date.isoformat()} 为本月最后一个周四，且 {month_key} 尚未推送，允许执行。"
+
+
+def build(target_date: date, force_month: bool = False, mode: str = "auto") -> None:
     target_str = target_date.strftime("%Y-%m-%d")
     ranges = get_period_ranges(target_date)
-    include_monthly = force_month or is_last_wednesday_of_month(target_date)
-
     generated: list[dict[str, Any]] = []
-    w_start, w_end = ranges["weekly"]
-    generated.append(build_single_periodic("weekly", w_start, w_end, target_date))
 
-    if include_monthly:
-        log("检测到当前为本月最后一个周三（或已指定强制月报），同步生成当月阶段性月报...")
+    if mode == "weekly":
+        w_start, w_end = ranges["weekly"]
+        rep = build_single_periodic("weekly", w_start, w_end, target_date)
+        generated.append(rep)
+        (REPORTS_DIR / "latest_weekly.json").write_text(
+            json.dumps({"date": target_str, "mode": "weekly", "reports": [rep]}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    elif mode == "monthly":
+        if not force_month and not is_last_thursday_of_month(target_date):
+            log(f"[跳过] {target_str} 不是本月最后一个周四，本次不生成月报。")
+            return
         m_start, m_end = ranges["monthly"]
-        generated.append(build_single_periodic("monthly", m_start, m_end, target_date))
+        rep = build_single_periodic("monthly", m_start, m_end, target_date)
+        generated.append(rep)
+        (REPORTS_DIR / "latest_monthly.json").write_text(
+            json.dumps({"date": target_str, "mode": "monthly", "reports": [rep]}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    else:
+        include_monthly = force_month or is_last_thursday_of_month(target_date)
+        w_start, w_end = ranges["weekly"]
+        w_rep = build_single_periodic("weekly", w_start, w_end, target_date)
+        generated.append(w_rep)
+        (REPORTS_DIR / "latest_weekly.json").write_text(
+            json.dumps({"date": target_str, "mode": "weekly", "reports": [w_rep]}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        if include_monthly:
+            log("检测到当前为本月最后一个周四（或已指定强制月报），同步生成当月阶段性月报...")
+            m_start, m_end = ranges["monthly"]
+            m_rep = build_single_periodic("monthly", m_start, m_end, target_date)
+            generated.append(m_rep)
+            (REPORTS_DIR / "latest_monthly.json").write_text(
+                json.dumps({"date": target_str, "mode": "monthly", "reports": [m_rep]}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
 
     update_periodic_index_html()
 
+    # 兼容保留 latest_periodic.json 索引
     manifest = {
         "date": target_str,
-        "is_last_wednesday": include_monthly,
+        "mode": mode,
+        "is_last_thursday": is_last_thursday_of_month(target_date),
         "reports": generated,
     }
     (REPORTS_DIR / "latest_periodic.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    log("PERIODIC_BUILD_SUCCESS")
+    log(f"PERIODIC_BUILD_SUCCESS ({mode})")
 
 
 def _load_push_log() -> dict[str, Any]:
@@ -1390,16 +1505,16 @@ def send_wechat_card(date_label: str, content_text: str, target_url: str) -> Non
     log(f"卡片推送完成：成功 {success_count}/{len(openids)} 人 -> {target_url}")
 
 
-def notify(target_date: date, force: bool = False) -> None:
+def notify(target_date: date, force: bool = False, mode: str = "auto") -> None:
     target_str = target_date.strftime("%Y-%m-%d")
-    manifest_path = REPORTS_DIR / "latest_periodic.json"
+    manifest_path = _manifest_path_for_mode(mode)
     if not manifest_path.exists():
-        raise FileNotFoundError("找不到 reports/latest_periodic.json，请先运行 build。")
+        raise FileNotFoundError(f"找不到 {manifest_path.name}，请先运行 build --mode {mode}。")
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("date") != target_str:
         raise RuntimeError(
-            f"latest_periodic.json 日期为 {manifest.get('date')}，与目标日期 {target_str} 不符，已中止推送。"
+            f"{manifest_path.name} 日期为 {manifest.get('date')}，与目标日期 {target_str} 不符，已中止推送。"
         )
 
     push_log = _load_push_log()
@@ -1407,10 +1522,19 @@ def notify(target_date: date, force: bool = False) -> None:
 
     for rep in manifest.get("reports", []):
         r_type = rep["report_type"]
-        push_key = f"{target_str}_{r_type}"
-        if not force and push_log.get(push_key):
-            log(f"[跳过] {target_str} 的 {r_type} 报告已推送过（如需重发请加 --force）。")
+        if mode in {"weekly", "monthly"} and r_type != mode:
             continue
+
+        push_key = f"{target_str}_{r_type}"
+        month_key = _monthly_push_key(target_date) if r_type == "monthly" else ""
+
+        if not force:
+            if push_log.get(push_key):
+                log(f"[跳过] {target_str} 的 {r_type} 报告已推送过（如需重发请加 --force）。")
+                continue
+            if month_key and push_log.get(month_key):
+                log(f"[跳过] 本月月报 {month_key} 已推送过，确保每月只推送一次。")
+                continue
 
         stats = rep["stats"]
         ev_cnt = stats["unique_event_count"]
@@ -1438,29 +1562,43 @@ def notify(target_date: date, force: bool = False) -> None:
         send_wechat_card(date_label, msg_text, target_url)
 
         push_log[push_key] = NOW_KH.isoformat()
+        if month_key:
+            push_log[month_key] = NOW_KH.isoformat()
         _save_push_log(push_log)
         time.sleep(1.0)
 
 
 def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] not in {"build", "notify", "all"}:
-        print("用法：python run_periodic.py build | notify | all [--force-month] [--force] [--date YYYY-MM-DD]")
+    if len(sys.argv) < 2 or sys.argv[1] not in {"build", "notify", "all", "check-monthly"}:
+        print(
+            "用法：python run_periodic.py build | notify | all | check-monthly "
+            "[--mode weekly|monthly|auto] [--force-month] [--force] [--date YYYY-MM-DD]"
+        )
         return 2
 
     cmd = sys.argv[1]
     extra_args = sys.argv[2:]
+    mode = parse_mode(extra_args)
     force_month = "--force-month" in extra_args
     force_push = "--force" in extra_args
     target_date = parse_target_date(extra_args)
 
     try:
+        if cmd == "check-monthly":
+            due, reason = is_monthly_due(target_date, force=force_push or force_month)
+            log(reason)
+            if os.getenv("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                    fh.write(f"should_run={'true' if due else 'false'}\n")
+            print(f"MONTHLY_DUE={'true' if due else 'false'}")
+            return 0
         if cmd == "build":
-            build(target_date=target_date, force_month=force_month)
+            build(target_date=target_date, force_month=force_month, mode=mode)
         elif cmd == "notify":
-            notify(target_date=target_date, force=force_push)
+            notify(target_date=target_date, force=force_push, mode=mode)
         elif cmd == "all":
-            build(target_date=target_date, force_month=force_month)
-            notify(target_date=target_date, force=force_push)
+            build(target_date=target_date, force_month=force_month, mode=mode)
+            notify(target_date=target_date, force=force_push, mode=mode)
         return 0
     except Exception as exc:
         log(f"[ERROR] {type(exc).__name__}: {exc}")
