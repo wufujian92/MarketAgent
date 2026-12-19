@@ -2,15 +2,22 @@ name: 市场动态周报与月报
 
 on:
   schedule:
-    # UTC 每周三 07:00 = 柬埔寨时间 (UTC+7) 每周三 14:00
-    - cron: '0 7 * * 3'
+    # 1. 每周四 09:30 (柬埔寨时间 UTC+7) = UTC 02:30 -> 生成并推送周报
+    - cron: '30 2 * * 4'
+    # 2. 每周四 11:00 (柬埔寨时间 UTC+7) = UTC 04:00 -> 脚本自动判断是否为本月最后一个周四，是则生成并推送月报
+    - cron: '0 4 * * 4'
   workflow_dispatch:
     inputs:
-      force_month:
-        description: '测试专用：强制同时生成并推送月报（true/false）'
+      mode:
+        description: '手动测试模式（auto=按当前时间自动判断 | weekly=仅测周报 | monthly=仅测月报 | all=周报+月报）'
         required: false
-        default: 'false'
-        type: boolean
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - weekly
+          - monthly
+          - auto
 
 permissions:
   contents: write
@@ -44,15 +51,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Determine execution mode
+        id: determine
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run_mode=${{ github.event.inputs.mode }}" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event.schedule }}" = "30 2 * * 4" ]; then
+            echo "run_mode=weekly" >> $GITHUB_OUTPUT
+          elif [ "${{ github.event.schedule }}" = "0 4 * * 4" ]; then
+            echo "run_mode=monthly" >> $GITHUB_OUTPUT
+          else
+            echo "run_mode=auto" >> $GITHUB_OUTPUT
+          fi
+
       - name: Step 1 - Build weekly / monthly reports
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          if [ "${{ github.event.inputs.force_month }}" = "true" ]; then
-            python run_periodic.py build --force-month
-          else
-            python run_periodic.py build
-          fi
+        run: python run_periodic.py build --mode ${{ steps.determine.outputs.run_mode }}
 
       - name: Step 2 - Commit and push periodic reports
         run: |
@@ -81,7 +96,7 @@ jobs:
           WX_APPSECRET: ${{ secrets.WX_APPSECRET }}
           WX_OPENID: ${{ secrets.WX_OPENID }}
           WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
-        run: python run_periodic.py notify
+        run: python run_periodic.py notify --mode ${{ steps.determine.outputs.run_mode }}
 
       - name: Step 4 - Commit push log to prevent duplicate notifications
         if: always()
