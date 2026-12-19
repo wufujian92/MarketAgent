@@ -6,6 +6,12 @@ on:
     - cron: '0 1 * * *'
   # 支持在 GitHub Actions 页面随时手动触发测试
   workflow_dispatch:
+    inputs:
+      skip_notify:
+        description: '仅生成网页和归档文件，跳过微信卡片推送（测试用）'
+        required: false
+        default: false
+        type: boolean
 
 # 增加 pages 和 id-token 权限
 permissions:
@@ -21,7 +27,6 @@ concurrency:
 jobs:
   build-and-notify:
     runs-on: ubuntu-latest
-    # 必须声明 environment，deploy-pages 需要它
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -42,7 +47,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install requests feedparser
 
-      - name: Step 1 - Build daily report
+      - name: Step 1 - Build daily report (6 sections)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python run_daily.py build
@@ -52,27 +57,24 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f reports/ docs/
-          git diff --staged --quiet || git commit -m "chore: update daily market report"
+          git diff --staged --quiet || git commit -m "chore: update daily market report (6 sections)"
           git pull --rebase origin main || true
           git push
 
-      # 初始化 Pages 配置
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
-      # 将 docs 目录打包为静态产物
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: 'docs/'
 
-      # 同步部署到 GitHub Pages，此步执行成功 = 网页已彻底更新
       - name: Step 2.5 - Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
 
-      # 只有上面一步部署彻底成功，才会执行发微信
       - name: Step 3 - Send WeChat card after deployment
+        if: ${{ github.event.inputs.skip_notify != 'true' }}
         env:
           WX_APPID: ${{ secrets.WX_APPID }}
           WX_APPSECRET: ${{ secrets.WX_APPSECRET }}
