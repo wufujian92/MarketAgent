@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-MarketAgent - 柬埔寨航空及市场周报 / 月报独立引擎（第一阶段）
+MarketAgent - 柬埔寨航空及市场周报 / 月报独立引擎（六大固定监测板块版）
 Commands:
-  python run_periodic.py build                  # 生成本周周报（若为本月最后一个周三则同步生成月报）
-  python run_periodic.py notify                 # 推送本周周报（若为本月最后一个周三则分两张卡片推送周报+月报）
-  python run_periodic.py all                    # 生成并立即推送
-  python run_periodic.py build --force-month    # 强制同时生成周报与月报（用于非月末周三的测试）
-  python run_periodic.py build --date 2026-12-30  # 模拟指定日期运行（测试专用）
-  python run_periodic.py notify --force         # 忽略当日已推送记录，强制重新发送微信卡片
+  python run_periodic.py build                    # 生成本周周报（月末最后一个周三同步生成阶段性月报）
+  python run_periodic.py notify                   # 推送本周周报（月末最后一个周三分两张卡片推送周报+月报）
+  python run_periodic.py all                      # 生成并立即推送
+  python run_periodic.py build --force-month      # 强制同时生成周报与月报
+  python run_periodic.py build --date 2026-12-30  # 模拟指定日期运行
+  python run_periodic.py notify --force           # 忽略当日已推送记录，强制重新发送微信卡片
 """
 
 from __future__ import annotations
@@ -65,12 +65,46 @@ GEMINI_MODELS = [
 
 PUSH_LOG_PATH = REPORTS_DIR / "periodic_push_log.json"
 
+# 六大固定监测板块
 CATEGORIES_ORDER = [
     "中文媒体头条",
     "经济贸易旅游",
     "民航行业动态",
     "竞争对手监测",
+    "重要会议会展及节庆活动",
+    "法律法规与政策监测",
 ]
+
+POLICY_COMPLIANCE_DOMAINS = [
+    "1. 民航监管与航空运输政策",
+    "2. 航空安全、安保及机场运行管理",
+    "3. 出入境管理、签证及外国人居留政策",
+    "4. 海关、进出口及货运监管",
+    "5. 税务、增值税及财政政策",
+    "6. 劳动用工、薪酬及社会保障",
+    "7. 外商投资、商业登记及企业经营",
+    "8. 外汇管理、银行及金融监管",
+    "9. 数据保护、网络安全及个人信息管理",
+    "10. 消费者权益、票务销售及服务管理",
+    "11. 反洗钱、反恐融资及商业合规",
+    "12. 环境保护、公共卫生及其他经营监管",
+]
+
+POLICY_STATUS_OPTIONS = [
+    "已发布、尚未生效",
+    "已正式生效",
+    "征求意见稿",
+    "政策草案",
+    "政策修订",
+    "已废止或失效",
+    "官方信息尚未核实",
+]
+
+# 状态优先级（用于同一政策跨日合并时保留更权威或较新状态）
+POLICY_AUTHORITY_RANK = {
+    "官方原文直连": 2,
+    "媒体报道（待核实官方原文）": 1,
+}
 
 
 def log(message: str) -> None:
@@ -78,7 +112,6 @@ def log(message: str) -> None:
 
 
 def parse_target_date(argv: list[str]) -> date:
-    """支持通过 --date YYYY-MM-DD 传入模拟日期，默认返回柬埔寨当前日期"""
     for i, arg in enumerate(argv):
         if arg == "--date" and i + 1 < len(argv):
             return datetime.strptime(argv[i + 1].strip(), "%Y-%m-%d").date()
@@ -88,7 +121,6 @@ def parse_target_date(argv: list[str]) -> date:
 
 
 def is_last_wednesday_of_month(target_date: date) -> bool:
-    """判断 target_date 是否为当月最后一个周三（weekday() == 2 表示周三）"""
     if target_date.weekday() != 2:
         return False
     days_in_month = calendar.monthrange(target_date.year, target_date.month)[1]
@@ -96,11 +128,6 @@ def is_last_wednesday_of_month(target_date: date) -> bool:
 
 
 def get_period_ranges(target_date: date) -> dict[str, tuple[date, date]]:
-    """
-    计算统计区间：
-    - 周报：上周三 至 本周二（共7天，截止推送日前一天）
-    - 月报：当月1日 至 推送日前一天（周二），阶段性月报
-    """
     end_date = target_date - timedelta(days=1)
     weekly_start = target_date - timedelta(days=7)
     monthly_start = date(end_date.year, end_date.month, 1)
@@ -130,9 +157,102 @@ def canonicalize_url(url: str) -> str:
     return re.sub(r"([?&])(utm_[^=&]+|ocid|ved|usg|hl|gl|ceid)=[^&]*", "", clean).rstrip("?&")
 
 
+def merge_events_across_days(raw_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """跨日合并第5板块重点会议会展及节庆活动，保留最新预测与出现次数"""
+    merged: list[dict[str, Any]] = []
+    # 按归档日期升序遍历，确保相同活动用较新报道覆盖或补充
+    for ev in sorted(raw_events, key=lambda x: x.get("归档日期", "")):
+        name = str(ev.get("活动名称", "")).strip()
+        if not name:
+            continue
+        link = canonicalize_url(ev.get("来源链接", ""))
+        matched = None
+        for ex in merged:
+            ex_link = canonicalize_url(ex.get("来源链接", ""))
+            if (link and ex_link and link == ex_link) or (
+                _title_similarity(name, ex.get("活动名称", "")) >= 0.72
+            ):
+                matched = ex
+                break
+
+        if matched is not None:
+            matched["跟踪天数"] = matched.get("跟踪天数", 1) + 1
+            if ev.get("归档日期") and ev["归档日期"] not in matched.get("出现日期列表", []):
+                matched.setdefault("出现日期列表", []).append(ev["归档日期"])
+            # 若新记录置信度更高，或人数不再是“公开资料未披露”，则更新关键预测字段
+            if (
+                ("公开资料未披露" in str(matched.get("预计参与人数", "")) and "公开资料未披露" not in str(ev.get("预计参与人数", "")))
+                or (ev.get("置信度") == "高" and matched.get("置信度") != "高")
+            ):
+                for k, v in ev.items():
+                    if k not in {"跟踪天数", "出现日期列表"} and v:
+                        matched[k] = v
+        else:
+            rec = dict(ev)
+            rec["跟踪天数"] = 1
+            rec["出现日期列表"] = [ev.get("归档日期", "")] if ev.get("归档日期") else []
+            merged.append(rec)
+
+    conf_rank = {"高": 3, "中": 2, "低": 1}
+    merged.sort(key=lambda x: (conf_rank.get(x.get("置信度", "低"), 0), x.get("跟踪天数", 1), x.get("归档日期", "")), reverse=True)
+    return merged
+
+
+def merge_policies_across_days(raw_policies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    跨日合并第6板块法规与政策：
+    同一法规出现多日跟踪时，优先保留“官方原文直连”及较新归档日期的记录。
+    """
+    merged: list[dict[str, Any]] = []
+    for pol in sorted(raw_policies, key=lambda x: x.get("归档日期", "")):
+        name = str(pol.get("政策或法规名称", "")).strip()
+        if not name:
+            continue
+        o_link = canonicalize_url(pol.get("原始官方链接", ""))
+        n_link = canonicalize_url(pol.get("新闻来源链接", ""))
+
+        matched = None
+        for ex in merged:
+            ex_o = canonicalize_url(ex.get("原始官方链接", ""))
+            ex_n = canonicalize_url(ex.get("新闻来源链接", ""))
+            if (
+                (o_link and ex_o and o_link == ex_o)
+                or (n_link and ex_n and n_link == ex_n)
+                or (_title_similarity(name, ex.get("政策或法规名称", "")) >= 0.72)
+            ):
+                matched = ex
+                break
+
+        if matched is not None:
+            matched["跟踪天数"] = matched.get("跟踪天数", 1) + 1
+            if pol.get("归档日期") and pol["归档日期"] not in matched.get("出现日期列表", []):
+                matched.setdefault("出现日期列表", []).append(pol["归档日期"])
+            old_rank = POLICY_AUTHORITY_RANK.get(matched.get("来源权威级别", ""), 0)
+            new_rank = POLICY_AUTHORITY_RANK.get(pol.get("来源权威级别", ""), 0)
+            if new_rank > old_rank or (new_rank == old_rank and pol.get("归档日期", "") >= matched.get("归档日期", "")):
+                for k, v in pol.items():
+                    if k not in {"跟踪天数", "出现日期列表"} and v:
+                        matched[k] = v
+        else:
+            rec = dict(pol)
+            rec["跟踪天数"] = 1
+            rec["出现日期列表"] = [pol.get("归档日期", "")] if pol.get("归档日期") else []
+            merged.append(rec)
+
+    def sort_key(p: dict[str, Any]) -> tuple[int, int, int, str]:
+        need_action = 1 if p.get("是否需要营业部采取行动") == "是" else 0
+        need_flow = 1 if p.get("是否需要调整现有业务流程") == "是" else 0
+        auth = POLICY_AUTHORITY_RANK.get(p.get("来源权威级别", ""), 0)
+        return (need_action, need_flow, auth, str(p.get("归档日期", "")))
+
+    merged.sort(key=sort_key, reverse=True)
+    return merged
+
+
 def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, Any]:
     """
     严格基于 reports/daily_YYYY-MM-DD.json 汇总指定日期范围的历史数据。
+    兼容旧版（4板块）与新版（6板块，含 events_analysis 与 policies_analysis）。
     明确区分“有数据日期”与“缺失日期”，绝不将缺失日期当作零数据。
     """
     total_days = (end_date - start_date).days + 1
@@ -140,6 +260,9 @@ def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, 
     missing_dates: list[str] = []
     daily_snapshots: list[dict[str, Any]] = []
     raw_items: list[dict[str, Any]] = []
+    raw_events: list[dict[str, Any]] = []
+    raw_policies: list[dict[str, Any]] = []
+    holiday_reminders: list[dict[str, Any]] = []
 
     curr = start_date
     while curr <= end_date:
@@ -164,6 +287,21 @@ def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, 
                         enriched = dict(item)
                         enriched["归档日期"] = d_str
                         raw_items.append(enriched)
+
+                for ev in data.get("events_analysis") or []:
+                    if isinstance(ev, dict):
+                        e_copy = dict(ev)
+                        e_copy["归档日期"] = d_str
+                        raw_events.append(e_copy)
+
+                for pol in data.get("policies_analysis") or []:
+                    if isinstance(pol, dict):
+                        p_copy = dict(pol)
+                        p_copy["归档日期"] = d_str
+                        raw_policies.append(p_copy)
+
+                if data.get("fixed_holiday_reminders"):
+                    holiday_reminders = list(data.get("fixed_holiday_reminders") or [])
             except Exception as exc:
                 log(f"[警告] 读取 {daily_file.name} 出错，标记为缺失：{exc}")
                 missing_dates.append(d_str)
@@ -204,7 +342,13 @@ def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, 
             merged_items.append(new_entry)
 
     merged_items.sort(key=lambda x: (x["报道热度"], x.get("发布时间", "")), reverse=True)
+    merged_events = merge_events_across_days(raw_events)
+    merged_policies = merge_policies_across_days(raw_policies)
+
     category_counts = Counter(item.get("分类", "未分类") for item in merged_items)
+    event_conf_counts = Counter(ev.get("置信度", "低") for ev in merged_events)
+    policy_status_counts = Counter(p.get("政策状态", "官方信息尚未核实") for p in merged_policies)
+    policy_domain_counts = Counter(p.get("涉及合规领域", "未分类") for p in merged_policies)
 
     return {
         "start_date": start_date.strftime("%Y-%m-%d"),
@@ -219,10 +363,18 @@ def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, 
         "category_counts": dict(category_counts),
         "daily_snapshots": daily_snapshots,
         "items": merged_items,
+        "events_analysis": merged_events,
+        "event_conf_counts": dict(event_conf_counts),
+        "policies_analysis": merged_policies,
+        "policy_status_counts": dict(policy_status_counts),
+        "policy_domain_counts": dict(policy_domain_counts),
+        "policy_action_count": sum(1 for p in merged_policies if p.get("是否需要营业部采取行动") == "是"),
+        "policy_flow_count": sum(1 for p in merged_policies if p.get("是否需要调整现有业务流程") == "是"),
+        "holiday_reminders": holiday_reminders,
     }
 
 
-def gemini_generate(prompt: str, timeout: int = 75) -> str:
+def gemini_generate(prompt: str, timeout: int = 80) -> str:
     if not GEMINI_KEY:
         raise RuntimeError("环境变量 GEMINI_API_KEY 为空，请检查 GitHub Secrets 配置")
 
@@ -277,12 +429,13 @@ def clean_markdown_symbols(text: str) -> str:
 
 
 def generate_periodic_analysis(report_type: str, agg: dict[str, Any]) -> str:
-    """基于历史汇总数据生成周报或阶段性月报 AI 综合研判"""
     is_monthly = report_type == "monthly"
     period_label = "阶段性月报（当月1日至推送日前一日）" if is_monthly else "周报（过去7个自然日）"
-    word_limit = "1500" if is_monthly else "1200"
+    word_limit = "1800" if is_monthly else "1500"
 
-    if agg["available_days"] == 0 or agg["unique_event_count"] == 0:
+    if agg["available_days"] == 0 or (
+        agg["unique_event_count"] == 0 and not agg["events_analysis"] and not agg["policies_analysis"]
+    ):
         return (
             f"本周期（{agg['start_date']} 至 {agg['end_date']}）共 {agg['total_days']} 天，"
             f"实际有效归档日报 {agg['available_days']} 天（缺失 {agg['missing_days']} 天），"
@@ -290,7 +443,7 @@ def generate_periodic_analysis(report_type: str, agg: dict[str, Any]) -> str:
         )
 
     if not GEMINI_KEY:
-        return "未配置 GEMINI_API_KEY，暂无AI综合研判；请查看下方统计表与重点新闻清单。"
+        return "未配置 GEMINI_API_KEY，暂无AI综合研判；请查看下方统计表与六大板块明细。"
 
     missing_note = (
         f"缺失日期：{', '.join(agg['missing_dates'])}（共 {agg['missing_days']} 天无归档文件，严禁推测或补全这些日期的数据）"
@@ -298,51 +451,68 @@ def generate_periodic_analysis(report_type: str, agg: dict[str, Any]) -> str:
         else "无缺失日期，本周期每日归档数据完整。"
     )
 
-    top_items = agg["items"][:45]
+    top_items = agg["items"][:40]
     events_text = "\n".join(
         f"{idx}. [{it.get('分类', '')}] {it.get('标题', '')} "
         f"(归档日:{it.get('归档日期', '')}, 媒体关注度:{it.get('报道热度', 1)}, 来源:{it.get('来源', '')})"
         for idx, it in enumerate(top_items, 1)
-    )
+    ) or "无常规归档事件"
+
+    sec5_digest = "\n".join(
+        f"- {ev.get('活动名称', '')}｜类别:{ev.get('活动分类', '')}｜时间:{ev.get('举办时间', '')}｜地点:{ev.get('举办地点', '')}｜"
+        f"数据性质:{ev.get('数据性质', '')}｜置信度:{ev.get('置信度', '')}｜机场影响:{ev.get('涉及机场影响', '')}"
+        for ev in agg["events_analysis"][:15]
+    ) or "本周期暂无新增第5板块结构化活动预测记录"
+
+    sec6_digest = "\n".join(
+        f"- {p.get('政策或法规名称', '')}｜领域:{p.get('涉及合规领域', '')}｜状态:{p.get('政策状态', '')}｜"
+        f"来源级别:{p.get('来源权威级别', '')}｜需调整流程:{p.get('是否需要调整现有业务流程', '')}｜需采取行动:{p.get('是否需要营业部采取行动', '')}"
+        for p in agg["policies_analysis"][:18]
+    ) or "本周期暂无新增第6板块结构化合规政策记录"
 
     prompt = f"""
-你是中国国际航空驻金边营业部的资深市场分析人员。请基于已归档的历史日报数据，撰写内部市场{period_label}综合研判。
+你是中国国际航空驻金边营业部的资深市场分析人员。请基于已归档的历史日报数据（六大固定监测板块），撰写内部市场{period_label}综合研判。
 统计区间：{agg['start_date']} 至 {agg['end_date']}（共 {agg['total_days']} 天，已归档 {agg['available_days']} 天）。
 数据完整性说明：{missing_note}
 
 【硬性纪律】
-1. 只能基于下方提供的已归档事件撰写，严禁编造任何未在列表中的航班、班次、票价、客座率或政策；若存在缺失日期，不得将其当作“零新闻”或自行脑补。
-2. 只输出以下五个部分，不要添加大标题或落款日期；全文控制在 {word_limit} 个汉字以内，短句分条，关键结论、航司、航线与风险使用**加粗**。
-3. 航司与机场规范：统一写**国航金边—北京航线**、**深航金边—深圳航线**、**德崇国际机场**（或德崇机场），海口—金边航线按海南航空分析。
-4. 第五部分行动建议直接用“1. 2. 3. 4.”编号列出具体业务动作，不要在开头写“建议：”二字，不得对已结束的历史事件提出过期动作。
+1. 只能基于下方提供的已归档事件撰写，严禁编造任何未列出的航班、班次、票价、参与人数、增长百分比或政策；缺失日期不得当作“零新闻”或脑补。
+2. 只输出以下七个部分，不要添加大标题或落款日期；全文控制在 {word_limit} 个汉字以内，短句分条，关键结论、航司、航线与风险使用**加粗**。
+3. 航司与机场规范：统一写**国航金边—北京航线**、**深航金边—深圳航线**、**海南航空海口—金边航线**、**德崇国际机场**（严禁写TIA或CA KTI—PEK）。
+4. 第5板块必须区分①已公布实际数据/②主办方预测数据/③AI推测，并保留置信度标注。
+5. 第6板块必须准确引用7类法定状态，严禁把“官方信息尚未核实”或“政策草案/征求意见稿”写成“已正式生效”。
+6. 第七部分行动建议直接用“1. 2. 3. 4.”编号列出具体业务动作，不要在开头写“建议：”二字。
 
 **一、本周期宏观经贸与出入境政策趋势**
-提炼本周期内柬埔寨经济、贸易、旅游、签证及出入境政策的核心动向（2—4条）。
-
 **二、柬埔寨民航与机场运行动态**
-总结德崇国际机场、暹粒吴哥机场、西港机场及民航局（SSCA）在本周期的重点动态与吞吐趋势（2—4条）。
-
 **三、同业航司与渠道竞争格局**
-梳理中柬航线（南航、东航、厦航、海航、春秋、柬国航、柬埔寨航空等）及东南亚/日韩中转航司、代理人/旅行社的运力与市场动作。
-
-**四、对国航金边—北京线与深航金边—深圳线的阶段性影响评估**
+**四、重要会议会展及节庆活动预测汇总（第5板块）**
+总结重点活动分布、机场（德崇国际机场/暹粒吴哥机场/西哈努克机场）阶段性高峰窗口、团队客源与营销关注点，注明数据性质与置信度。
+**五、法律法规与12大合规领域监测汇总（第6板块）**
+按领域与政策状态归纳影响营业部的重点政策，单独突出“需调整业务流程”或“需营业部采取行动”的条目及核实状态。
+**六、对国航金边—北京线与深航金边—深圳线的阶段性影响评估**
 分条评估**客运市场**、**收益与价格压力**、**航线竞争格局**、**航空货运**及**核心机会与风险**。
+**七、下阶段营业部重点工作建议**
+提出 3—5 条可落地的具体跟进事项。
 
-**五、下阶段营业部重点工作建议**
-提出 3—5 条针对航线维护、大客户/旅行社渠道、OTA 与货运代理的可落地跟进建议。
-
-【本周期已归档去重重点事件（按媒体报道热度排序）】
+【本周期已归档重点事件（常规六板块去重）】
 {events_text}
+
+【第5板块结构化活动预测清单】
+{sec5_digest}
+
+【第6板块结构化合规政策清单】
+{sec6_digest}
 """
     try:
-        res = gemini_generate(prompt, timeout=85)
+        res = gemini_generate(prompt, timeout=90)
         return clean_markdown_symbols(res) if res else "AI未生成综合研判。"
     except Exception as exc:
         safe_err = re.sub(r"(key=)[^&\s\"']+", r"\1***", str(exc))
         if GEMINI_KEY:
             safe_err = safe_err.replace(GEMINI_KEY, "***")
         log(f"[警告] Gemini {report_type} 分析失败：{safe_err}")
-        return "AI综合研判暂不可用，请查阅下方数据统计与新闻明细。"
+        return "AI综合研判暂不可用，请查阅下方六大板块统计表与台账附件。"
 
 
 def _set_cell_background(cell, hex_color: str) -> None:
@@ -350,7 +520,7 @@ def _set_cell_background(cell, hex_color: str) -> None:
     cell._tc.get_or_add_tcPr().append(shading)
 
 
-def _set_cell_margins(cell, top=100, bottom=100, left=140, right=140) -> None:
+def _set_cell_margins(cell, top=90, bottom=90, left=110, right=110) -> None:
     tcPr = cell._tc.get_or_add_tcPr()
     tcMar = OxmlElement("w:tcMar")
     for m, val in [("top", top), ("bottom", bottom), ("left", left), ("right", right)]:
@@ -359,6 +529,16 @@ def _set_cell_margins(cell, top=100, bottom=100, left=140, right=140) -> None:
         node.set(qn("w:type"), "dxa")
         tcMar.append(node)
     tcPr.append(tcMar)
+
+
+def _add_styled_heading(doc: Document, text: str, size: float = 12.5, space_before: int = 12) -> None:
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(space_before)
+    p.paragraph_format.space_after = Pt(4)
+    r = p.add_run(text)
+    r.bold = True
+    r.font.size = Pt(size)
+    r.font.color.rgb = RGBColor(0x14, 0x4A, 0x7E)
 
 
 def export_periodic_word(
@@ -373,14 +553,14 @@ def export_periodic_word(
     style_normal = doc.styles["Normal"]
     style_normal.font.name = "Microsoft YaHei"
     style_normal._element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
-    style_normal.font.size = Pt(10.5)
+    style_normal.font.size = Pt(10)
     style_normal.font.color.rgb = RGBColor(0x22, 0x2B, 0x3A)
 
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     run_t = p_title.add_run(title)
     run_t.bold = True
-    run_t.font.size = Pt(16)
+    run_t.font.size = Pt(15.5)
     run_t.font.color.rgb = RGBColor(0x14, 0x4A, 0x7E)
 
     p_meta = doc.add_paragraph()
@@ -389,12 +569,12 @@ def export_periodic_word(
         f"统计区间：{agg['start_date']} 至 {agg['end_date']}（共 {agg['total_days']} 天） ｜ "
         f"生成时间：{NOW_KH.strftime('%Y-%m-%d %H:%M')}（柬埔寨时间）\n"
         f"数据覆盖：已归档 {agg['available_days']} 天，缺失 {agg['missing_days']} 天 ｜ "
-        f"去重有效事件：{agg['unique_event_count']} 条"
+        f"去重事件：{agg['unique_event_count']} 条 ｜ 重点活动预测：{len(agg['events_analysis'])} 项 ｜ 法规政策：{len(agg['policies_analysis'])} 条"
     )
     if report_type == "monthly":
         meta_text += "\n【注：本报告为当月1日至推送日前一日之阶段性月报】"
     run_m = p_meta.add_run(meta_text)
-    run_m.font.size = Pt(9.5)
+    run_m.font.size = Pt(9)
     run_m.font.color.rgb = RGBColor(0x5A, 0x68, 0x7A)
 
     if agg["missing_dates"]:
@@ -403,28 +583,23 @@ def export_periodic_word(
             f"⚠ 数据完整性提示：以下日期缺少每日归档文件，已如实标记未作补全：{', '.join(agg['missing_dates'])}"
         )
         r_warn.bold = True
-        r_warn.font.size = Pt(9.5)
+        r_warn.font.size = Pt(9)
         r_warn.font.color.rgb = RGBColor(0xB4, 0x3C, 0x1E)
 
-    h1 = doc.add_paragraph()
-    r1 = h1.add_run("一、分类数据统计概览")
-    r1.bold = True
-    r1.font.size = Pt(12.5)
-    r1.font.color.rgb = RGBColor(0x14, 0x4A, 0x7E)
-
+    # 一、六大板块统计
+    _add_styled_heading(doc, "一、六大固定监测板块数据统计概览", space_before=8)
     table = doc.add_table(rows=1, cols=3)
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
     table.style = "Table Grid"
-    headers = ["监测板块", "去重有效事件数", "占比"]
-    hdr_cells = table.rows[0].cells
-    for idx, text in enumerate(headers):
-        _set_cell_background(hdr_cells[idx], "174A7E")
-        _set_cell_margins(hdr_cells[idx])
-        p = hdr_cells[idx].paragraphs[0]
+    for idx, text in enumerate(["监测板块", "去重有效事件数", "占比"]):
+        cell = table.rows[0].cells[idx]
+        _set_cell_background(cell, "174A7E")
+        _set_cell_margins(cell)
+        p = cell.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         r = p.add_run(text)
         r.bold = True
-        r.font.size = Pt(10)
+        r.font.size = Pt(9.5)
         r.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
 
     total_u = max(1, agg["unique_event_count"])
@@ -433,25 +608,20 @@ def export_periodic_word(
         row_cells = table.add_row().cells
         vals = [cat, f"{cnt} 条", f"{(cnt / total_u * 100):.1f}%" if agg["unique_event_count"] else "0.0%"]
         for idx, val in enumerate(vals):
-            _set_cell_margins(row_cells[idx], top=70, bottom=70)
+            _set_cell_margins(row_cells[idx], top=65, bottom=65)
             p = row_cells[idx].paragraphs[0]
             p.alignment = WD_ALIGN_PARAGRAPH.LEFT if idx == 0 else WD_ALIGN_PARAGRAPH.CENTER
             r = p.add_run(val)
-            r.font.size = Pt(10)
+            r.font.size = Pt(9.5)
 
-    h2 = doc.add_paragraph()
-    h2.paragraph_format.space_before = Pt(12)
-    r2 = h2.add_run("二、市场与竞争态势综合研判（AI 辅助汇总）")
-    r2.bold = True
-    r2.font.size = Pt(12.5)
-    r2.font.color.rgb = RGBColor(0x14, 0x4A, 0x7E)
-
+    # 二、综合研判
+    _add_styled_heading(doc, "二、市场与合规态势综合研判（AI 辅助汇总）")
     for line in analysis.splitlines():
         clean_line = line.strip()
         if not clean_line:
             continue
         p = doc.add_paragraph()
-        p.paragraph_format.space_after = Pt(4)
+        p.paragraph_format.space_after = Pt(3)
         parts = re.split(r"(\*\*.*?\*\*)", clean_line)
         for part in parts:
             if part.startswith("**") and part.endswith("**"):
@@ -460,40 +630,114 @@ def export_periodic_word(
             else:
                 p.add_run(part)
 
-    h3 = doc.add_paragraph()
-    h3.paragraph_format.space_before = Pt(12)
-    r3 = h3.add_run("三、本周期重点新闻与事件明细（已去重）")
-    r3.bold = True
-    r3.font.size = Pt(12.5)
-    r3.font.color.rgb = RGBColor(0x14, 0x4A, 0x7E)
+    # 三、第5板块专章
+    _add_styled_heading(doc, f"三、重要会议会展及节庆活动航空预测（第5板块，共 {len(agg['events_analysis'])} 项）")
+    if agg["events_analysis"]:
+        ev_table = doc.add_table(rows=1, cols=6)
+        ev_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        ev_table.style = "Table Grid"
+        ev_headers = ["活动名称/类别", "时间/地点", "参与人数/数据性质", "机场与航线影响", "营销机会/高峰", "置信度/不确定性"]
+        for idx, text in enumerate(ev_headers):
+            c = ev_table.rows[0].cells[idx]
+            _set_cell_background(c, "1E5B8E")
+            _set_cell_margins(c, top=70, bottom=70, left=80, right=80)
+            p = c.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r = p.add_run(text)
+            r.bold = True
+            r.font.size = Pt(8.5)
+            r.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
 
+        for ev in agg["events_analysis"]:
+            rc = ev_table.add_row().cells
+            cols = [
+                f"{ev.get('活动名称', '')}\n[{ev.get('活动分类', '')}]",
+                f"时间：{ev.get('举办时间', '')}（{ev.get('持续天数', '')}）\n地点：{ev.get('举办地点', '')}",
+                f"人数：{ev.get('预计参与人数', '')}\n性质：{ev.get('数据性质', '')}\n来源：{ev.get('人数与数据来源', '')}",
+                f"机场：{ev.get('涉及机场影响', '')}\n航线：{ev.get('中柬及其他国际航线影响', '')}",
+                f"高峰：{ev.get('集中到达与离境高峰研判', '')}\n机会：{ev.get('重点关注航线日期与营销机会', '')}",
+                f"置信度：{ev.get('置信度', '')}\n说明：{ev.get('预测依据与不确定性说明', '')}",
+            ]
+            for idx, val in enumerate(cols):
+                _set_cell_margins(rc[idx], top=55, bottom=55, left=70, right=70)
+                p = rc[idx].paragraphs[0]
+                r = p.add_run(val)
+                r.font.size = Pt(8)
+    else:
+        doc.add_paragraph("本周期内无新增第5板块结构化活动预测记录。").runs[0].font.size = Pt(9)
+
+    # 四、第6板块专章
+    _add_styled_heading(doc, f"四、法律法规与政策监测合规台账（第6板块，共 {len(agg['policies_analysis'])} 条）")
+    p_kpi = doc.add_paragraph(
+        f"其中：需营业部采取行动 {agg['policy_action_count']} 条 ｜ "
+        f"需调整业务流程 {agg['policy_flow_count']} 条 ｜ "
+        f"官方信息尚未核实 {agg['policy_status_counts'].get('官方信息尚未核实', 0)} 条"
+    )
+    p_kpi.runs[0].font.size = Pt(9)
+    p_kpi.runs[0].bold = True
+
+    if agg["policies_analysis"]:
+        pol_table = doc.add_table(rows=1, cols=6)
+        pol_table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        pol_table.style = "Table Grid"
+        pol_headers = ["政策/法规名称及机构", "合规领域", "政策状态/权威度", "发布/生效日", "航司与营业部影响", "流程调整/需行动"]
+        for idx, text in enumerate(pol_headers):
+            c = pol_table.rows[0].cells[idx]
+            _set_cell_background(c, "174A7E")
+            _set_cell_margins(c, top=70, bottom=70, left=80, right=80)
+            p = c.paragraphs[0]
+            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            r = p.add_run(text)
+            r.bold = True
+            r.font.size = Pt(8.5)
+            r.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+
+        for pol in agg["policies_analysis"]:
+            rc = pol_table.add_row().cells
+            cols = [
+                f"{pol.get('政策或法规名称', '')}\n机构：{pol.get('发布机构', '')}",
+                str(pol.get("涉及合规领域", "")),
+                f"{pol.get('政策状态', '')}\n[{pol.get('来源权威级别', '')}]",
+                f"发布：{pol.get('发布日期', '')}\n生效：{pol.get('生效日期', '')}",
+                f"核心：{pol.get('政策核心内容', '')}\n影响：{pol.get('对航空公司及金边营业部的具体影响', '')}",
+                f"改流程：{pol.get('是否需要调整现有业务流程', '')}\n需行动：{pol.get('是否需要营业部采取行动', '')}\n{pol.get('行动事项建议', '')}",
+            ]
+            for idx, val in enumerate(cols):
+                _set_cell_margins(rc[idx], top=55, bottom=55, left=70, right=70)
+                p = rc[idx].paragraphs[0]
+                r = p.add_run(val)
+                r.font.size = Pt(8)
+    else:
+        doc.add_paragraph("本周期内无新增第6板块结构化法规政策记录。").runs[0].font.size = Pt(9)
+
+    # 五、六大板块新闻明细
+    _add_styled_heading(doc, "五、本周期全板块重点新闻与事件明细（已去重）")
     for cat in CATEGORIES_ORDER:
         cat_items = [it for it in agg["items"] if it.get("分类") == cat]
         p_cat = doc.add_paragraph()
-        p_cat.paragraph_format.space_before = Pt(8)
+        p_cat.paragraph_format.space_before = Pt(7)
         rc = p_cat.add_run(f"【{cat}】（共 {len(cat_items)} 条）")
         rc.bold = True
-        rc.font.size = Pt(11)
+        rc.font.size = Pt(10.5)
         rc.font.color.rgb = RGBColor(0x28, 0x78, 0xB8)
 
         if not cat_items:
             p_empty = doc.add_paragraph("本周期该板块无新增归档记录。")
-            p_empty.runs[0].font.size = Pt(9.5)
+            p_empty.runs[0].font.size = Pt(9)
             continue
 
         for idx, it in enumerate(cat_items, 1):
             p_item = doc.add_paragraph()
-            p_item.paragraph_format.space_after = Pt(3)
+            p_item.paragraph_format.space_after = Pt(2.5)
             r_idx = p_item.add_run(f"{idx}. {it.get('标题', '')}")
             r_idx.bold = True
-            r_idx.font.size = Pt(10)
-
+            r_idx.font.size = Pt(9.5)
             meta_line = (
                 f"\n    来源：{it.get('来源', '')} ｜ 归档日期：{it.get('归档日期', '')} ｜ "
                 f"媒体热度：{it.get('报道热度', 1)} ｜ 链接：{it.get('链接', '')}"
             )
             r_sub = p_item.add_run(meta_line)
-            r_sub.font.size = Pt(8.5)
+            r_sub.font.size = Pt(8)
             r_sub.font.color.rgb = RGBColor(0x66, 0x75, 0x88)
 
     doc.save(output_path)
@@ -507,20 +751,22 @@ def export_periodic_excel(
 ) -> None:
     wb = Workbook()
 
-    ws_sum = wb.active
-    ws_sum.title = "数据概览与完整性"
-
     header_fill = PatternFill(start_color="174A7E", end_color="174A7E", fill_type="solid")
     sub_fill = PatternFill(start_color="E8F1FA", end_color="E8F1FA", fill_type="solid")
     warn_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
-    font_white = Font(name="Microsoft YaHei", size=10, bold=True, color="FFFFFF")
-    font_bold = Font(name="Microsoft YaHei", size=10, bold=True)
-    font_norm = Font(name="Microsoft YaHei", size=10)
+    green_fill = PatternFill(start_color="E6F4EA", end_color="E6F4EA", fill_type="solid")
+    amber_fill = PatternFill(start_color="FEF7E0", end_color="FEF7E0", fill_type="solid")
+    font_white = Font(name="Microsoft YaHei", size=9.5, bold=True, color="FFFFFF")
+    font_bold = Font(name="Microsoft YaHei", size=9.5, bold=True)
+    font_norm = Font(name="Microsoft YaHei", size=9.5)
     thin_side = Side(style="thin", color="D0D7DE")
     border_all = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
+    # ===== Sheet 1: 数据概览与完整性 =====
+    ws_sum = wb.active
+    ws_sum.title = "数据概览与完整性"
     ws_sum["A1"] = title
-    ws_sum["A1"].font = Font(name="Microsoft YaHei", size=14, bold=True, color="174A7E")
+    ws_sum["A1"].font = Font(name="Microsoft YaHei", size=13.5, bold=True, color="174A7E")
     ws_sum.merge_cells("A1:D1")
 
     meta_rows = [
@@ -531,19 +777,23 @@ def export_periodic_excel(
         ("实际有归档天数", f"{agg['available_days']} 天"),
         ("缺失归档天数", f"{agg['missing_days']} 天"),
         ("缺失日期明细", ", ".join(agg["missing_dates"]) if agg["missing_dates"] else "无缺失"),
-        ("去重后有效事件总数", f"{agg['unique_event_count']} 条"),
+        ("全板块去重有效事件总数", f"{agg['unique_event_count']} 条"),
+        ("第5板块重点活动预测数", f"{len(agg['events_analysis'])} 项"),
+        ("第6板块法规政策数", f"{len(agg['policies_analysis'])} 条（需行动 {agg['policy_action_count']} 条 / 需改流程 {agg['policy_flow_count']} 条）"),
     ]
     for idx, (k, v) in enumerate(meta_rows, start=3):
-        ws_sum.cell(row=idx, column=1, value=k).font = font_bold
-        ws_sum.cell(row=idx, column=1).fill = sub_fill
-        val_cell = ws_sum.cell(row=idx, column=2, value=v)
-        val_cell.font = font_norm
+        c1 = ws_sum.cell(row=idx, column=1, value=k)
+        c1.font = font_bold
+        c1.fill = sub_fill
+        c1.border = border_all
+        c2 = ws_sum.cell(row=idx, column=2, value=v)
+        c2.font = font_norm
+        c2.border = border_all
         if k == "缺失日期明细" and agg["missing_dates"]:
-            val_cell.fill = warn_fill
-        ws_sum.cell(row=idx, column=1).border = border_all
-        val_cell.border = border_all
+            c2.fill = warn_fill
 
-    start_cat_row = 12
+    # 六大板块表
+    start_cat_row = 14
     for col_idx, h in enumerate(["监测板块", "有效事件数", "占比"], start=1):
         c = ws_sum.cell(row=start_cat_row, column=col_idx, value=h)
         c.fill = header_fill
@@ -563,11 +813,32 @@ def export_periodic_excel(
             if c_idx > 1:
                 cell.alignment = Alignment(horizontal="center")
 
-    ws_sum.column_dimensions["A"].width = 24
-    ws_sum.column_dimensions["B"].width = 52
+    # 政策状态分布表
+    start_pol_row = start_cat_row + len(CATEGORIES_ORDER) + 3
+    for col_idx, h in enumerate(["第6板块政策法定状态分布", "条数"], start=1):
+        c = ws_sum.cell(row=start_pol_row, column=col_idx, value=h)
+        c.fill = header_fill
+        c.font = font_white
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border = border_all
+
+    for offset, st in enumerate(POLICY_STATUS_OPTIONS, start=1):
+        r_idx = start_pol_row + offset
+        cnt = agg["policy_status_counts"].get(st, 0)
+        c1 = ws_sum.cell(row=r_idx, column=1, value=st)
+        c2 = ws_sum.cell(row=r_idx, column=2, value=cnt)
+        c1.font = font_norm
+        c2.font = font_norm
+        c1.border = border_all
+        c2.border = border_all
+        c2.alignment = Alignment(horizontal="center")
+
+    ws_sum.column_dimensions["A"].width = 30
+    ws_sum.column_dimensions["B"].width = 56
     ws_sum.column_dimensions["C"].width = 16
     ws_sum.column_dimensions["D"].width = 18
 
+    # ===== Sheet 2: 重点事件明细台账（全6板块新闻） =====
     ws_list = wb.create_sheet(title="重点事件明细台账")
     list_headers = ["序号", "监测板块", "事件标题", "主来源媒体", "报道热度", "首次归档日", "发布时间", "关联媒体", "原文链接"]
     for c_idx, h in enumerate(list_headers, start=1):
@@ -602,9 +873,133 @@ def export_periodic_excel(
 
     ws_list.freeze_panes = "A2"
     ws_list.auto_filter.ref = f"A1:I{max(2, len(agg['items']) + 1)}"
-    col_widths = [8, 16, 48, 18, 12, 14, 18, 28, 36]
-    for idx, w in enumerate(col_widths, start=1):
+    for idx, w in enumerate([7, 22, 48, 18, 10, 14, 18, 28, 36], start=1):
         ws_list.column_dimensions[get_column_letter(idx)].width = w
+
+    # ===== Sheet 3: 会议会展与节庆预测（第5板块） =====
+    ws_ev = wb.create_sheet(title="会议会展与节庆预测")
+    ev_headers = [
+        "序号", "活动名称", "活动分类（8大范围）", "举办时间", "持续天数", "举办地点",
+        "预计参与人数", "数据性质（①/②/③）", "人数与数据来源",
+        "国际及商务旅客比例", "主要客源国/城市", "涉及机场影响",
+        "中柬及其他国际航线影响", "集中到达/离境高峰", "国航客座率/收益/团队影响",
+        "重点关注航线日期与营销机会", "置信度", "预测依据与不确定性说明", "来源链接", "跟踪天数",
+    ]
+    for c_idx, h in enumerate(ev_headers, start=1):
+        c = ws_ev.cell(row=1, column=c_idx, value=h)
+        c.fill = header_fill
+        c.font = font_white
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_all
+
+    for idx, ev in enumerate(agg["events_analysis"], start=1):
+        r_idx = idx + 1
+        vals = [
+            idx,
+            ev.get("活动名称", ""),
+            ev.get("活动分类", ""),
+            ev.get("举办时间", ""),
+            ev.get("持续天数", ""),
+            ev.get("举办地点", ""),
+            ev.get("预计参与人数", ""),
+            ev.get("数据性质", ""),
+            ev.get("人数与数据来源", ""),
+            ev.get("国际参与者与商务旅客比例", ""),
+            ev.get("主要客源国及客源城市", ""),
+            ev.get("涉及机场影响", ""),
+            ev.get("中柬及其他国际航线影响", ""),
+            ev.get("集中到达与离境高峰研判", ""),
+            ev.get("对国航客座率销售收益及团队客源影响", ""),
+            ev.get("重点关注航线日期与营销机会", ""),
+            ev.get("置信度", ""),
+            ev.get("预测依据与不确定性说明", ""),
+            ev.get("来源链接", ""),
+            ev.get("跟踪天数", 1),
+        ]
+        for c_idx, val in enumerate(vals, start=1):
+            cell = ws_ev.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = font_norm
+            cell.border = border_all
+            cell.alignment = Alignment(
+                horizontal="center" if c_idx in {1, 17, 20} else "left",
+                vertical="center",
+                wrap_text=True,
+            )
+            if c_idx == 17:
+                if val == "高":
+                    cell.fill = green_fill
+                elif val == "中":
+                    cell.fill = amber_fill
+
+    ws_ev.freeze_panes = "C2"
+    ws_ev.auto_filter.ref = f"A1:T{max(2, len(agg['events_analysis']) + 1)}"
+    ev_widths = [6, 30, 24, 16, 12, 18, 18, 22, 22, 18, 20, 26, 28, 24, 26, 28, 10, 30, 30, 10]
+    for idx, w in enumerate(ev_widths, start=1):
+        ws_ev.column_dimensions[get_column_letter(idx)].width = w
+
+    # ===== Sheet 4: 法规政策12领域合规台账（第6板块） =====
+    ws_pol = wb.create_sheet(title="法规政策12领域合规台账")
+    pol_headers = [
+        "序号", "政策或法规名称", "发布机构", "涉及合规领域（12大领域）", "次要领域",
+        "政策状态（7类严格区分）", "来源权威级别", "发布日期", "生效日期", "适用对象",
+        "政策核心内容", "对航司及金边营业部影响", "是否需调整业务流程", "是否需采取行动",
+        "行动事项建议", "执行及跟踪状态", "核实说明", "原始官方链接", "新闻来源链接", "跟踪天数",
+    ]
+    for c_idx, h in enumerate(pol_headers, start=1):
+        c = ws_pol.cell(row=1, column=c_idx, value=h)
+        c.fill = header_fill
+        c.font = font_white
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border_all
+
+    for idx, pol in enumerate(agg["policies_analysis"], start=1):
+        r_idx = idx + 1
+        vals = [
+            idx,
+            pol.get("政策或法规名称", ""),
+            pol.get("发布机构", ""),
+            pol.get("涉及合规领域", ""),
+            pol.get("次要合规领域", ""),
+            pol.get("政策状态", ""),
+            pol.get("来源权威级别", ""),
+            pol.get("发布日期", ""),
+            pol.get("生效日期", ""),
+            pol.get("适用对象", ""),
+            pol.get("政策核心内容", ""),
+            pol.get("对航空公司及金边营业部的具体影响", ""),
+            pol.get("是否需要调整现有业务流程", ""),
+            pol.get("是否需要营业部采取行动", ""),
+            pol.get("行动事项建议", ""),
+            pol.get("政策执行及跟踪状态", ""),
+            pol.get("核实说明", ""),
+            pol.get("原始官方链接", ""),
+            pol.get("新闻来源链接", ""),
+            pol.get("跟踪天数", 1),
+        ]
+        for c_idx, val in enumerate(vals, start=1):
+            cell = ws_pol.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = font_norm
+            cell.border = border_all
+            cell.alignment = Alignment(
+                horizontal="center" if c_idx in {1, 6, 8, 9, 13, 14, 20} else "left",
+                vertical="center",
+                wrap_text=True,
+            )
+            if c_idx == 6:
+                if val == "已正式生效":
+                    cell.fill = green_fill
+                elif val in {"政策草案", "征求意见稿"}:
+                    cell.fill = amber_fill
+                elif val == "已废止或失效":
+                    cell.fill = warn_fill
+            if c_idx in {13, 14} and val == "是":
+                cell.fill = warn_fill
+
+    ws_pol.freeze_panes = "C2"
+    ws_pol.auto_filter.ref = f"A1:T{max(2, len(agg['policies_analysis']) + 1)}"
+    pol_widths = [6, 30, 20, 26, 18, 18, 22, 13, 14, 20, 32, 32, 14, 14, 28, 24, 28, 28, 28, 10]
+    for idx, w in enumerate(pol_widths, start=1):
+        ws_pol.column_dimensions[get_column_letter(idx)].width = w
 
     wb.save(output_path)
 
@@ -613,6 +1008,28 @@ def format_analysis_html(analysis: str) -> str:
     escaped = html.escape(analysis)
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
     return escaped.replace("\n", "<br>")
+
+
+def _confidence_style(conf: str) -> str:
+    if conf == "高":
+        return "background:#e6f4ea;color:#137333;border:1px solid #ceead6;"
+    if conf == "中":
+        return "background:#fef7e0;color:#b06000;border:1px solid #feefc3;"
+    return "background:#f1f3f4;color:#5f6368;border:1px solid #dadce0;"
+
+
+def _policy_status_style(status: str) -> str:
+    if status == "已正式生效":
+        return "background:#e6f4ea;color:#137333;border:1px solid #ceead6;"
+    if status == "已发布、尚未生效":
+        return "background:#e8f0fe;color:#1967d2;border:1px solid #d2e3fc;"
+    if status in {"征求意见稿", "政策草案"}:
+        return "background:#fef7e0;color:#b06000;border:1px solid #feefc3;"
+    if status == "政策修订":
+        return "background:#f3e8fd;color:#7627bb;border:1px solid #e9d2fd;"
+    if status == "已废止或失效":
+        return "background:#fce8e6;color:#c5221f;border:1px solid #fad2cf;"
+    return "background:#f1f5f9;color:#475569;border:1px solid #cbd5e1;"
 
 
 def render_periodic_html(
@@ -639,12 +1056,59 @@ def render_periodic_html(
         pct = f"{(cnt / total_u * 100):.1f}%" if agg["unique_event_count"] else "0.0%"
         cat_rows.append(f"<tr><td>{html.escape(cat)}</td><td>{cnt} 条</td><td>{pct}</td></tr>")
 
+    # 第5板块 HTML
+    ev_cards = []
+    for idx, ev in enumerate(agg["events_analysis"], 1):
+        conf = ev.get("置信度", "低")
+        link = html.escape(ev.get("来源链接", ""), quote=True)
+        t_html = f'<a href="{link}" target="_blank" rel="noopener">{html.escape(ev.get("活动名称", ""))}</a>' if link else html.escape(ev.get("活动名称", ""))
+        ev_cards.append(
+            f'<div class="card">'
+            f'<div class="card-head"><strong>{idx}. {t_html}</strong>'
+            f'<span class="tags">'
+            f'<span class="tag tag-neutral">{html.escape(ev.get("数据性质", ""))}</span>'
+            f'<span class="tag" style="{_confidence_style(conf)}">置信度：{html.escape(conf)}</span>'
+            f'</span></div>'
+            f'<div class="meta">类别：{html.escape(ev.get("活动分类", ""))} ｜ 时间：{html.escape(ev.get("举办时间", ""))}（{html.escape(ev.get("持续天数", ""))}） ｜ 地点：{html.escape(ev.get("举办地点", ""))} ｜ 跟踪：{ev.get("跟踪天数", 1)}天</div>'
+            f'<div class="detail"><strong>预计人数：</strong>{html.escape(ev.get("预计参与人数", ""))}（{html.escape(ev.get("人数与数据来源", ""))}）<br>'
+            f'<strong>机场/航线影响：</strong>{html.escape(ev.get("涉及机场影响", ""))}；{html.escape(ev.get("中柬及其他国际航线影响", ""))}<br>'
+            f'<strong>高峰与营销机会：</strong>{html.escape(ev.get("集中到达与离境高峰研判", ""))}；{html.escape(ev.get("重点关注航线日期与营销机会", ""))}<br>'
+            f'<strong>依据与不确定性：</strong>{html.escape(ev.get("预测依据与不确定性说明", ""))}</div></div>'
+        )
+
+    # 第6板块 HTML
+    pol_cards = []
+    for idx, pol in enumerate(agg["policies_analysis"], 1):
+        st = pol.get("政策状态", "官方信息尚未核实")
+        o_link = html.escape(pol.get("原始官方链接", ""), quote=True)
+        n_link = html.escape(pol.get("新闻来源链接", ""), quote=True)
+        links = []
+        if o_link:
+            links.append(f'<a href="{o_link}" target="_blank" rel="noopener">原始官方链接</a>')
+        if n_link and n_link != o_link:
+            links.append(f'<a href="{n_link}" target="_blank" rel="noopener">新闻来源链接</a>')
+        pol_cards.append(
+            f'<div class="card">'
+            f'<div class="card-head"><strong>{idx}. {html.escape(pol.get("政策或法规名称", ""))}</strong>'
+            f'<span class="tags">'
+            f'<span class="tag" style="{_policy_status_style(st)}">{html.escape(st)}</span>'
+            f'<span class="tag tag-neutral">{html.escape(pol.get("来源权威级别", ""))}</span>'
+            f'</span></div>'
+            f'<div class="meta">领域：{html.escape(pol.get("涉及合规领域", ""))} ｜ 发布机构：{html.escape(pol.get("发布机构", ""))} ｜ 发布：{html.escape(pol.get("发布日期", ""))} ｜ 生效：{html.escape(pol.get("生效日期", ""))}</div>'
+            f'<div class="detail"><strong>核心内容：</strong>{html.escape(pol.get("政策核心内容", ""))}<br>'
+            f'<strong>对航司/营业部影响：</strong>{html.escape(pol.get("对航空公司及金边营业部的具体影响", ""))}<br>'
+            f'<strong>流程与行动：</strong>需调整业务流程：<strong>{html.escape(pol.get("是否需要调整现有业务流程", ""))}</strong> ｜ '
+            f'需采取行动：<strong>{html.escape(pol.get("是否需要营业部采取行动", ""))}</strong>'
+            f'{("（" + html.escape(pol.get("行动事项建议", "")) + "）") if pol.get("行动事项建议") else ""}<br>'
+            f'<strong>核实说明：</strong>{html.escape(pol.get("核实说明", ""))} ｜ {" ｜ ".join(links) if links else "无直连"}</div></div>'
+        )
+
     sections_html = []
     for cat in CATEGORIES_ORDER:
         cat_items = [it for it in agg["items"] if it.get("分类") == cat]
         if not cat_items:
             continue
-        sections_html.append(f"<h2>{html.escape(cat)}（{len(cat_items)}条）</h2><ul>")
+        sections_html.append(f"<h3>{html.escape(cat)}（{len(cat_items)}条）</h3><ul>")
         for it in cat_items:
             t = html.escape(it.get("标题", ""))
             src = html.escape(it.get("来源", ""))
@@ -664,18 +1128,26 @@ def render_periodic_html(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)}</title>
 <style>
-body{{font-family:Arial,'Microsoft YaHei',sans-serif;max-width:920px;margin:24px auto;padding:0 16px;color:#243044;line-height:1.75}}
-h1{{color:#174a7e;margin-bottom:8px}} h2{{border-left:4px solid #2878b8;padding-left:10px;margin-top:28px}}
+body{{font-family:Arial,'Microsoft YaHei',sans-serif;max-width:980px;margin:24px auto;padding:0 16px;color:#243044;line-height:1.7}}
+h1{{color:#174a7e;margin-bottom:8px}} h2{{border-left:4px solid #2878b8;padding-left:10px;margin-top:30px;color:#174a7e}}
+h3{{color:#1e3a5f;margin-top:20px}}
 .badge{{display:inline-block;background:#174a7e;color:#fff;padding:2px 10px;border-radius:4px;font-size:12px;margin-bottom:8px}}
 .downloads{{background:#eef5fc;padding:12px 16px;border-radius:8px;margin:14px 0;border:1px solid #cfe2f3}}
 .downloads a{{margin-right:18px;font-weight:bold;color:#145da0}}
 .warn{{background:#fff4e5;border-left:4px solid #d97706;padding:12px 16px;border-radius:6px;margin:14px 0;color:#7c2d12;font-size:14px}}
 .summary{{background:#f0f6fc;padding:18px;border-radius:8px;margin:18px 0}}
-table{{width:100%;border-collapse:collapse;margin:14px 0;font-size:14px}}
-th,td{{border:1px solid #d0d7de;padding:8px 12px;text-align:center}}
+.card{{border:1px solid #dce3ec;border-radius:8px;padding:12px 14px;margin:12px 0;background:#fff}}
+.card-head{{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}}
+.tags{{display:flex;gap:6px;flex-wrap:wrap}}
+.tag{{font-size:11.5px;padding:2px 8px;border-radius:4px;white-space:nowrap}}
+.tag-neutral{{background:#f1f5f9;color:#334155;border:1px solid #cbd5e1}}
+.meta{{font-size:12px;color:#5a687a;margin:4px 0 6px}}
+.detail{{font-size:13px;color:#334155}}
+table{{width:100%;border-collapse:collapse;margin:14px 0;font-size:13.5px}}
+th,td{{border:1px solid #d0d7de;padding:7px 12px;text-align:center}}
 th{{background:#174a7e;color:#fff}} td:first-child{{text-align:left}}
-li{{margin:10px 0}} small{{display:block;color:#687789}} a{{color:#145da0;text-decoration:none}}
-footer{{margin-top:36px;color:#888;font-size:12px}}
+li{{margin:9px 0}} small{{display:block;color:#687789}} a{{color:#145da0;text-decoration:none}}
+footer{{margin-top:36px;color:#888;font-size:12px;border-top:1px solid #e5e7eb;padding-top:12px}}
 </style>
 </head>
 <body>
@@ -686,22 +1158,27 @@ footer{{margin-top:36px;color:#888;font-size:12px}}
 <div class="downloads">
   📎 <strong>附件下载：</strong>
   <a href="{html.escape(docx_rel_path, quote=True)}" download>下载 Word 正式报告 (.docx)</a>
-  <a href="{html.escape(xlsx_rel_path, quote=True)}" download>下载 Excel 数据台账 (.xlsx)</a>
+  <a href="{html.escape(xlsx_rel_path, quote=True)}" download>下载 Excel 四表台账 (.xlsx)</a>
 </div>
 {missing_banner}
 <table>
-  <thead><tr><th>监测板块</th><th>去重有效事件数</th><th>占比</th></tr></thead>
+  <thead><tr><th>监测板块（六大固定板块）</th><th>去重有效事件数</th><th>占比</th></tr></thead>
   <tbody>{''.join(cat_rows)}</tbody>
 </table>
-<div class="summary"><strong>阶段性市场综合研判</strong><br><br>{format_analysis_html(analysis)}</div>
+<div class="summary"><strong>阶段性市场与合规综合研判</strong><br><br>{format_analysis_html(analysis)}</div>
+<h2>重要会议会展及节庆活动预测（第5板块 · {len(agg['events_analysis'])} 项）</h2>
+{''.join(ev_cards) if ev_cards else '<p>本周期暂无第5板块结构化活动预测归档。</p>'}
+<h2>法律法规与12大合规领域监测（第6板块 · {len(agg['policies_analysis'])} 条）</h2>
+<p style="font-size:13px;color:#475569">需营业部采取行动：<strong>{agg['policy_action_count']}</strong> 条 ｜ 需调整现有业务流程：<strong>{agg['policy_flow_count']}</strong> 条 ｜ 官方信息待核实：<strong>{agg['policy_status_counts'].get('官方信息尚未核实', 0)}</strong> 条</p>
+{''.join(pol_cards) if pol_cards else '<p>本周期暂无第6板块结构化合规政策归档。</p>'}
+<h2>本周期全板块新闻明细（已去重）</h2>
 {''.join(sections_html) if sections_html else '<p>本周期暂无符合条件的新增归档记录。</p>'}
-<footer>本页面由 MarketAgent 周报/月报引擎自动生成，严格基于历史日报归档数据汇总。</footer>
+<footer>本页面由 MarketAgent 周报/月报引擎自动生成，严格基于历史日报归档数据汇总（兼容旧版4板块历史JSON）。</footer>
 </body>
 </html>"""
 
 
 def update_periodic_index_html() -> None:
-    """生成 docs/periodic/index.html 汇总所有周报与月报入口"""
     pages = sorted(PERIODIC_DOCS_DIR.glob("*.html"), reverse=True)
     weekly_links = []
     monthly_links = []
@@ -727,7 +1204,7 @@ li{{margin:8px 0}} a{{color:#145da0;text-decoration:none}}
 </head>
 <body>
 <p><a href="../index.html">← 返回每日市场动态首页</a></p>
-<h1>柬埔寨航空及市场周报 / 月报归档</h1>
+<h1>柬埔寨航空及市场周报 / 月报归档（六大固定板块）</h1>
 <p>更新机制：每周三 14:00（柬埔寨时间）自动生成周报；每月最后一个周三 14:00 同步生成当月阶段性月报。</p>
 <h2>月度阶段性报告归档</h2>
 <ul>{''.join(monthly_links) if monthly_links else '<li>暂无月报归档</li>'}</ul>
@@ -792,6 +1269,12 @@ def build_single_periodic(
             "missing_dates": agg["missing_dates"],
             "unique_event_count": agg["unique_event_count"],
             "category_counts": agg["category_counts"],
+            "events_forecast_count": len(agg["events_analysis"]),
+            "policies_count": len(agg["policies_analysis"]),
+            "policy_action_count": agg["policy_action_count"],
+            "policy_flow_count": agg["policy_flow_count"],
+            "policy_status_counts": agg["policy_status_counts"],
+            "event_conf_counts": agg["event_conf_counts"],
         },
         "analysis": analysis,
     }
@@ -933,19 +1416,22 @@ def notify(target_date: date, force: bool = False) -> None:
         ev_cnt = stats["unique_event_count"]
         avail = stats["available_days"]
         total = stats["total_days"]
+        fc_cnt = stats.get("events_forecast_count", 0)
+        pol_cnt = stats.get("policies_count", 0)
+        pol_act = stats.get("policy_action_count", 0)
 
-        if r_type == "weekly":
-            date_label = f"{target_str}（市场周报）"
-            msg_text = (
-                f"【柬埔寨航空市场周报】{stats['start_date']}至{stats['end_date']}，"
-                f"已归档{avail}/{total}天共{ev_cnt}条重点动态，含Word/Excel附件下载，点击查看详情"
-            )
-        else:
-            date_label = f"{target_str}（阶段性月报）"
-            msg_text = (
-                f"【柬埔寨航空市场阶段性月报】{stats['start_date']}至{stats['end_date']}，"
-                f"已归档{avail}/{total}天共{ev_cnt}条重点动态，含Word/Excel附件下载，点击查看详情"
-            )
+        label_tag = "市场阶段性月报" if r_type == "monthly" else "市场周报"
+        extra_str = ""
+        if fc_cnt or pol_cnt:
+            extra_str = f"，含活动预测{fc_cnt}项、法规政策{pol_cnt}条"
+            if pol_act:
+                extra_str += f"({pol_act}条需行动)"
+
+        date_label = f"{target_str}（{label_tag}）"
+        msg_text = (
+            f"【柬埔寨航空{label_tag}】{stats['start_date']}至{stats['end_date']}，"
+            f"已归档{avail}/{total}天共{ev_cnt}条重点动态{extra_str}，附Word/Excel四表台账，点击查看详情"
+        )
 
         target_url = f"{site_base}/{rep['html_path']}?v={int(NOW_KH.timestamp())}"
         log(f"准备推送 {r_type} 卡片：{msg_text}")
