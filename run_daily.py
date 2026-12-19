@@ -29,6 +29,34 @@ import requests
 BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
 
+
+def _load_env_file(env_path: Path | None = None) -> None:
+    """支持本地运行从 .env 读取环境变量（不覆盖已存在的系统环境变量，绝不打印密钥）。"""
+    path = env_path or (BASE_DIR / ".env")
+    if not path.exists():
+        return
+    try:
+        from dotenv import load_dotenv  # type: ignore
+        load_dotenv(dotenv_path=path, override=False)
+        return
+    except Exception:
+        pass
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception:
+        pass
+
+
+_load_env_file()
+
 REPORTS_DIR = BASE_DIR / "reports"
 DOCS_DIR = BASE_DIR / "docs"
 ARCHIVE_DIR = DOCS_DIR / "archive"
@@ -42,6 +70,32 @@ TODAY_DATE = NOW_KH.date()
 TODAY = NOW_KH.strftime("%Y-%m-%d")
 
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+# GitHub Models 第二道 AI 审核配置（OpenAI Python SDK 兼容接口）
+# 重要提示：经核实官方文档，GitHub Models (models.github.ai) 已于 2026-07-30 正式下线退役。
+# 此处默认保留历史官方 Endpoint 与模型标识，并支持通过环境变量无缝切换至 Azure AI Foundry / OpenAI / DeepSeek 等现行 OpenAI 兼容接口。
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+SECOND_AI_API_KEY = os.getenv("SECOND_AI_API_KEY", "").strip() or GITHUB_TOKEN
+GITHUB_MODELS_BASE_URL = (
+    os.getenv("SECOND_AI_BASE_URL", "").strip()
+    or os.getenv("GITHUB_MODELS_BASE_URL", "").strip()
+    or "https://models.github.ai/inference"
+)
+GITHUB_MODELS_MODEL = (
+    os.getenv("SECOND_AI_MODEL", "").strip()
+    or os.getenv("GITHUB_MODELS_MODEL", "").strip()
+    or "openai/gpt-4o-mini"
+)
+try:
+    _timeout_raw = (
+        os.getenv("SECOND_AI_TIMEOUT", "").strip()
+        or os.getenv("GITHUB_MODELS_TIMEOUT", "").strip()
+        or "25"
+    )
+    GITHUB_MODELS_TIMEOUT = max(5, min(60, int(_timeout_raw)))
+except Exception:
+    GITHUB_MODELS_TIMEOUT = 25
+GITHUB_MODELS_MAX_INPUT_CHARS = 6000
+
 WX_APPID = os.getenv("WX_APPID", "").strip()
 WX_APPSECRET = os.getenv("WX_APPSECRET", "").strip()
 WX_OPENID = os.getenv("WX_OPENID", "").strip()
@@ -55,6 +109,10 @@ GEMINI_MODELS = [
     "gemini-3-flash-preview",
     "gemini-4-hydrogen",
 ]
+
+# 重点航空竞争监测名单（统一使用简称“海航”）
+COMPETITOR_CORE_AIRLINES = ["海航", "东航", "南航", "厦航"]
+COMPETITOR_OPTIONAL_AIRLINES = ["柬国航", "柬埔寨航空", "春秋航空", "深航", "越航", "泰航", "亚洲航空", "韩国航司"]
 
 # 六大固定监测板块
 CATEGORIES_ORDER = [
@@ -338,7 +396,7 @@ def is_official_url(url: str, source_name: str = "") -> bool:
     return any(n in target for n in official_names)
 
 
-def get_upcoming_fixed_holidays(ref_date: date, window_days: int = 45) -> list[dict[str, Any]]:
+def get_upcoming_fixed_holidays(ref_date: date, window_days: int = 60) -> list[dict[str, Any]]:
     """
     生成未来 window_days 天内的柬埔寨固定公历法定节庆提醒。
     严格区分：仅收录公历固定法定假日，农历节日绝不臆测具体日期。
@@ -634,12 +692,248 @@ def entry_datetime(entry: Any) -> datetime | None:
     return None
 
 
+def _reference_now_kh() -> datetime:
+    """当通过 --date 指定模拟日期时，确保时效性判断与目标日期一致。"""
+    if TODAY_DATE != NOW_KH.date():
+        return datetime(TODAY_DATE.year, TODAY_DATE.month, TODAY_DATE.day, 8, 0, tzinfo=KH_TZ)
+    return NOW_KH
+
+
 def is_recent_news(entry: Any, max_hours: int = 48) -> bool:
     published = entry_datetime(entry)
     if published is None:
         return False
-    age_hours = (NOW_KH - published).total_seconds() / 3600
+    ref_now = _reference_now_kh()
+    age_hours = (ref_now - published).total_seconds() / 3600
     return -1 <= age_hours <= max_hours
+
+
+def _sanitize_secret_text(text: str) -> str:
+    """对异常与日志中的敏感 Token / Key 进行脱敏处理。"""
+    out = str(text or "")
+    for secret in (GEMINI_KEY, GITHUB_TOKEN, SECOND_AI_API_KEY, WX_APPSECRET):
+        if secret:
+            out = out.replace(secret, "***")
+    out = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]+", r"\1***", out, flags=re.IGNORECASE)
+    out = re.sub(r"(key=|api_key=|secret=)[A-Za-z0-9._\-]+", r"\1***", out, flags=re.IGNORECASE)
+    out = re.sub(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b", r"\1_***", out)
+    out = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{10,}\b", "github_pat_***", out)
+    return out
+
+
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+_PAST_EVENT_MARKERS = [
+    "已结束", "已闭幕", "圆满落幕", "圆满结束", "闭幕", "落幕", "回顾",
+    "concluded", "ended", "wrapped up", "closed", "came to a close",
+    "held on", "took place on", "was held", "successfully concluded",
+]
+
+
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def extract_dates_from_text(text: str, ref_date: date | None = None) -> list[date]:
+    """从新闻标题/活动时间文本中提取显式公历日期，用于区分事件发生日与发布日。"""
+    if not text:
+        return []
+    base_year = (ref_date or TODAY_DATE).year
+    found: list[date] = []
+    seen_iso: set[str] = set()
+
+    def _add(d: date | None) -> None:
+        if d is None:
+            return
+        iso = d.isoformat()
+        if iso not in seen_iso:
+            seen_iso.add(iso)
+            found.append(d)
+
+    # 1. ISO / 斜杠日期区间：2026-11-15 至 2026-11-17 或 2026-11-15
+    for m in re.finditer(r"(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})", text):
+        _add(_safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+
+    # 2. 中文完整日期（含可选结束日）：2026年11月15日（至17日 / -17日）
+    for m in re.finditer(
+        r"(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日"
+        r"(?:\s*(?:至|到|—|–|-|~)\s*(?:(20\d{2})\s*年\s*)?(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*日)?",
+        text,
+    ):
+        y1, mo1, d1 = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        _add(_safe_date(y1, mo1, d1))
+        if m.group(6):
+            y2 = int(m.group(4)) if m.group(4) else y1
+            mo2 = int(m.group(5)) if m.group(5) else mo1
+            d2 = int(m.group(6))
+            _add(_safe_date(y2, mo2, d2))
+
+    # 3. 英文 Month DD(-DD), YYYY
+    month_pat = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    for m in re.finditer(
+        rf"\b({month_pat})\.?\s+(\d{{1,2}})(?:\s*(?:[-–—]|to)\s*(?:({month_pat})\.?\s*)?(\d{{1,2}}))?\s*,?\s*(20\d{{2}})\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        mo1 = _MONTH_MAP.get(m.group(1).lower(), 0)
+        d1 = int(m.group(2))
+        y = int(m.group(5))
+        _add(_safe_date(y, mo1, d1))
+        if m.group(4):
+            mo2 = _MONTH_MAP.get((m.group(3) or m.group(1)).lower(), mo1)
+            _add(_safe_date(y, mo2, int(m.group(4))))
+
+    # 4. 英文 DD(-DD) Month YYYY
+    for m in re.finditer(
+        rf"\b(\d{{1,2}})(?:\s*(?:[-–—]|to)\s*(\d{{1,2}}))?\s+({month_pat})\.?\s+(20\d{{2}})\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        mo = _MONTH_MAP.get(m.group(3).lower(), 0)
+        y = int(m.group(4))
+        _add(_safe_date(y, mo, int(m.group(1))))
+        if m.group(2):
+            _add(_safe_date(y, mo, int(m.group(2))))
+
+    # 5. 无年份中文日期（如 "11月15日"），仅在尚未提取出带年份日期时补充
+    if not found:
+        for m in re.finditer(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
+            mo, d = int(m.group(1)), int(m.group(2))
+            candidate = _safe_date(base_year, mo, d)
+            if candidate:
+                _add(candidate)
+
+    found.sort()
+    return found
+
+
+def source_authority_score(url: str, source_name: str = "") -> int:
+    """来源权威度排序权重：政府/民航官方 > 机场/航司/国际组织 > 权威媒体 > 普通来源。"""
+    if is_official_url(url, source_name):
+        return 3
+    target = f"{url} {source_name}".lower()
+    authoritative_media = [
+        "reuters", "apnews", "afp", "xinhua", "news.cn", "chinanews", "people.com.cn",
+        "caacnews", "carnoc", "akp", "khmertimeskh", "phnompenhpost", "freshnewsasia",
+        "kiripost", "cc-times", "jianhuadaily", "央视", "新华社", "中新网", "民航资源网",
+        "中国民航", "柬中时报", "柬华日报", "air cambodia", "cambodia airways",
+        "hainan airlines", "china eastern", "china southern", "xiamenair", "spring airlines",
+    ]
+    if any(k in target for k in authoritative_media):
+        return 2
+    return 1
+
+
+def assess_temporal_validity(
+    title: str,
+    pub_time_str: str,
+    ref_date: date,
+    category: str = "",
+    orig_title: str = "",
+) -> dict[str, Any]:
+    """
+    区分新闻发布日期、事件实际发生日期与活动计划举办日期：
+    - 检测活动是否早于 ref_date 已结束；
+    - 检测新闻发布日期与文本内事件日期相差过大（疑似旧闻重发）。
+    """
+    combined = f"{title} {orig_title}".strip()
+    lower = combined.lower()
+    pub_date: date | None = None
+    pub_match = re.match(r"^(\d{4}-\d{2}-\d{2})", (pub_time_str or "").strip())
+    if pub_match:
+        pub_date = _safe_date(
+            int(pub_match.group(1)[0:4]),
+            int(pub_match.group(1)[5:7]),
+            int(pub_match.group(1)[8:10]),
+        )
+
+    event_dates = extract_dates_from_text(combined, ref_date=pub_date or ref_date)
+    event_start = event_dates[0] if event_dates else None
+    event_end = event_dates[-1] if event_dates else None
+
+    has_past_marker = any(mk in lower for mk in _PAST_EVENT_MARKERS)
+    is_ended = False
+    date_mismatch = False
+    status = "time_verified"
+    credibility = "高" if pub_date else "低"
+    note = ""
+
+    if not pub_date:
+        status = "unknown_publish_date"
+        credibility = "低"
+        note = "缺少有效发布日期，降低可信度"
+    elif event_end is not None:
+        gap_days = abs((pub_date - event_end).days)
+        if event_end < ref_date:
+            is_ended = True
+            status = "event_ended"
+            if (pub_date - event_end).days > 7:
+                date_mismatch = True
+                credibility = "低"
+                note = f"发布日期({pub_date.isoformat()})晚于事件日期({event_end.isoformat()})达{(pub_date - event_end).days}天，疑似旧闻回顾/重新包装"
+            else:
+                credibility = "中"
+                note = f"活动/事件已于{event_end.isoformat()}结束，不得作为未来活动预测"
+        elif gap_days > 180 and event_start and event_start < ref_date:
+            date_mismatch = True
+            credibility = "低"
+            status = "date_mismatch"
+            note = f"发布日期({pub_date.isoformat()})与事件日期({event_start.isoformat()})跨度过大，需人工核实"
+        elif event_start and event_start <= ref_date <= event_end:
+            status = "ongoing"
+            note = f"活动正在进行（{event_start.isoformat()} 至 {event_end.isoformat()}）"
+        else:
+            status = "upcoming"
+            note = f"计划举办日期：{event_start.isoformat()}" + (
+                f" 至 {event_end.isoformat()}" if event_end != event_start else ""
+            )
+    elif has_past_marker and category == "重要会议会展及节庆活动":
+        is_ended = True
+        status = "event_ended"
+        credibility = "低"
+        note = "标题含闭幕/已结束表述，不得作为未来活动预测"
+
+    return {
+        "published_date": pub_date.isoformat() if pub_date else "",
+        "event_start_date": event_start.isoformat() if event_start else "",
+        "event_end_date": event_end.isoformat() if event_end else "",
+        "is_ended": is_ended,
+        "date_mismatch": date_mismatch,
+        "temporal_status": status,
+        "credibility": credibility,
+        "temporal_note": note,
+    }
+
+
+def is_event_record_ended(record: dict[str, Any], ref_date: date) -> bool:
+    """对第5板块结构化活动进行二次日期守卫，剔除已结束活动（如 2026-11-15 法语国家峰会）。"""
+    time_text = str(record.get("举办时间", "") or "")
+    name_text = str(record.get("活动名称", "") or "")
+    combined_lower = f"{time_text} {name_text}".lower()
+    if any(mk in combined_lower for mk in ["已结束", "已闭幕", "圆满落幕", "concluded", "ended", "wrapped up"]):
+        return True
+    dates = extract_dates_from_text(time_text, ref_date=ref_date)
+    if not dates:
+        dates = extract_dates_from_text(name_text, ref_date=ref_date)
+    if dates and dates[-1] < ref_date:
+        return True
+    return False
 
 
 def has_chinese(text: str) -> bool:
@@ -656,7 +950,7 @@ def clean_markdown_symbols(text: str) -> str:
 
 
 def extract_json_from_llm(text: str) -> Any:
-    """稳健提取 Gemini 返回的 JSON 对象或数组"""
+    """稳健提取 LLM 返回的 JSON 对象或数组"""
     raw = (text or "").strip()
     if not raw:
         return None
@@ -678,13 +972,14 @@ def extract_json_from_llm(text: str) -> Any:
 
 
 def normalize_aviation_terms(text: str) -> str:
-    """统一航司、航线与机场表述规范"""
+    """统一航司、航线与机场表述规范（海航统一使用简称“海航”）"""
     if not text:
         return ""
     out = str(text)
     out = re.sub(r"(?<![A-Za-z])TIA(?![A-Za-z])", "德崇国际机场", out)
     out = re.sub(r"CA\s*KTI\s*[—\-–/]\s*PEK", "国航金边—北京航线", out, flags=re.IGNORECASE)
     out = re.sub(r"ZH\s*KTI\s*[—\-–/]\s*SZX", "深航金边—深圳航线", out, flags=re.IGNORECASE)
+    out = out.replace("海南航空", "海航")
     return out.strip()
 
 
@@ -903,22 +1198,23 @@ def get_feed_configs() -> list[dict[str, Any]]:
             "limit": 10,
         },
 
-        # ================= 4. 竞争对手监测 =================
+        # ================= 4. 竞争对手监测（核心：海航/东航/南航/厦航；选择性：柬国航/柬埔寨航空/春秋航空等） =================
         {
             "category": "竞争对手监测",
             "max_hours": 72,
             "url": build_feed_url(
-                '("Cambodia" OR "Phnom Penh" OR "Techo" OR "KTI" OR "PNH" OR 柬埔寨 OR 金边 OR 德崇) '
-                '("Air Cambodia" OR "Cambodia Airways" OR "柬埔寨航空" OR "柬国航" OR '
-                '"China Eastern" OR "东航" OR "China Southern" OR "南航" OR '
-                '"Shenzhen Airlines" OR "深航" OR "Vietnam Airlines" OR "越南航空" OR '
-                '"Thai Airways" OR "泰国航空" OR AirAsia OR "亚洲航空" OR '
-                '"Korean Air" OR "大韩航空" OR Asiana OR "韩亚航空") '
+                '("Cambodia" OR "Phnom Penh" OR "Siem Reap" OR "Techo" OR "KTI" OR "PNH" OR 柬埔寨 OR 金边 OR 德崇) '
+                '("Hainan Airlines" OR "海航" OR "China Eastern" OR "东航" OR '
+                '"China Southern" OR "南航" OR "XiamenAir" OR "Xiamen Airlines" OR "厦航" OR '
+                '"Air Cambodia" OR "Cambodia Airways" OR "柬埔寨航空" OR "柬国航" OR '
+                '"Spring Airlines" OR "春秋航空" OR "Shenzhen Airlines" OR "深航" OR '
+                '"Vietnam Airlines" OR "越南航空" OR "Thai Airways" OR "泰国航空" OR '
+                'AirAsia OR "亚洲航空" OR "Korean Air" OR "大韩航空" OR Asiana OR "韩亚航空") '
                 '(route OR flight OR frequency OR schedule OR fare OR ticket OR price OR capacity OR '
                 '航线 OR 航班 OR 班次 OR 时刻 OR 票价 OR 运力 OR 增班 OR 复航) when:7d',
                 "en-US",
             ),
-            "limit": 20,
+            "limit": 24,
         },
         {
             "category": "竞争对手监测",
@@ -1139,16 +1435,33 @@ def collect_news(history_items: list[dict[str, str]] | None = None) -> list[dict
                     continue
 
                 published = entry_datetime(entry)
+                pub_str = published.strftime("%Y-%m-%d %H:%M") if published else ""
+                temporal = assess_temporal_validity(clean_title, pub_str, TODAY_DATE, final_category, clean_title)
+                if temporal["date_mismatch"] and final_category == "重要会议会展及节庆活动":
+                    log(f"  [时效过滤] 跳过旧闻重发活动：{clean_title[:40]}（{temporal['temporal_note']}）")
+                    continue
+
                 item: dict[str, Any] = {
                     "分类": final_category,
                     "标题": clean_title,
                     "原标题": clean_title,
                     "来源": source_name or "Google News",
-                    "发布时间": published.strftime("%Y-%m-%d %H:%M") if published else "",
+                    "发布时间": pub_str,
                     "链接": link,
+                    "发布日期": temporal["published_date"],
+                    "事件日期": temporal["event_start_date"],
+                    "事件结束日期": temporal["event_end_date"],
+                    "时效状态": temporal["temporal_status"],
+                    "可信度": temporal["credibility"],
+                    "来源权威分": source_authority_score(link, source_name),
                 }
+                if temporal["temporal_note"]:
+                    item["时效核验说明"] = temporal["temporal_note"]
                 if final_category == "重要会议会展及节庆活动":
                     item["活动范围分类"] = detect_event_scope_fallback(f"{clean_title} {source_name}")
+                    if temporal["is_ended"]:
+                        log(f"  [时效过滤] 跳过已结束活动（不得作为未来预测）：{clean_title[:40]}")
+                        continue
                 elif final_category == "法律法规与政策监测":
                     item["合规领域"] = detect_policy_domain_fallback(f"{clean_title} {source_name}")
                     item["政策状态初判"] = detect_policy_status_fallback(clean_title, source_name, link)
@@ -1163,7 +1476,8 @@ def collect_news(history_items: list[dict[str, str]] | None = None) -> list[dict
         except Exception as exc:
             log(f"[警告] {cfg['category']}采集失败：{exc}")
 
-    collected.sort(key=lambda x: x["发布时间"], reverse=True)
+    # 优先排序权威官方来源及较新发布时间
+    collected.sort(key=lambda x: (x.get("来源权威分", 1), x.get("发布时间", "")), reverse=True)
     before = len(collected)
     collected = deduplicate_news(collected)
     log(
@@ -1258,22 +1572,22 @@ def analyze_events_aviation_impact(
     holidays_text = "\n".join(
         f"- {h['活动名称']}（{h['举办时间']}，距今{h['距今天数']}天）"
         for h in upcoming_holidays
-    ) or "未来45天无固定公历法定假日"
+    ) or "未来60天无固定公历法定假日"
 
     scope_str = "；".join(EVENT_SCOPE_CATEGORIES)
     prompt = f"""
 你是中国国际航空驻金边营业部的航空市场预测分析师。
 报告日期：{TODAY}（柬埔寨时间）。
 
-请从以下新闻中筛选出真正对柬埔寨航空市场（客流、商务代表团、旅游团队、机场运行）有参考价值的重要会议、会展、节庆或大型活动，并对每项活动输出严格的 JSON 数组分析（剔除纯花边、已结束且无后续影响的小活动）。
+请从以下新闻中筛选出真正对柬埔寨航空市场（客流、商务代表团、旅游团队、机场运行）有参考价值的重要会议、会展、节庆或大型活动，并对每项活动输出严格的 JSON 数组分析（剔除纯花边、已结束的活动）。
 
-【未来45天内固定公历法定假日参考】
+【未来60天内固定公历法定假日参考】
 {holidays_text}
 
 【8大活动分类（"活动分类"字段必须严格从中选择一项）】
 {scope_str}
 
-【硬性反幻觉与预测规范】
+【硬性反幻觉、时效核验与预测规范】
 1. 必须严格区分三类数据性质（"数据性质"字段只能填以下三项之一）：
    - ① 已公布的活动及实际数据
    - ② 主办方预测数据
@@ -1281,8 +1595,8 @@ def analyze_events_aviation_impact(
 2. 如果新闻标题和已知事实中没有提供具体的参与人数、外国代表团比例、客流规模或增长百分比，必须在对应字段填写“公开资料未披露”，严禁编造任何数字或百分比！
 3. "置信度"字段只能填“高”、“中”、“低”之一，并在"预测依据与不确定性说明"中说明依据与不确定因素。
 4. 机场名称统一使用“德崇国际机场”、“暹粒吴哥国际机场”、“西哈努克国际机场”（严禁写TIA）。
-5. 航线表达统一使用“国航金边—北京航线”、“深航金边—深圳航线”、“海南航空海口—金边航线”，不得写成三字码拼接形式，不得把深圳航线写成国航航线。
-6. 若活动已经闭幕/结束（注意区分发布日期与实际举办日期），请在“举办时间”中标注“已结束”，不得提出“锁定本届回程机票”等过期建议，应转向后续届次或常态化合作机会。
+5. 航线表达统一使用“国航金边—北京航线”、“深航金边—深圳航线”、“海航海口—金边航线”，不得写成三字码拼接形式，不得把深圳航线写成国航航线。
+6. 严格区分新闻发布日期、事件实际发生日期与活动计划举办日期：凡实际举办/结束日期早于 {TODAY} 的活动（例如已结束的峰会或节庆），一律剔除，不得作为未来活动预测收录，更不得提出过期营销建议。
 7. 只输出纯 JSON 数组，不要输出任何 markdown 解释文字。每个对象必须包含以下键：
    活动名称, 活动分类, 举办时间, 持续天数, 举办地点, 预计参与人数, 数据性质, 人数与数据来源,
    国际参与者与商务旅客比例, 主要客源国及客源城市, 涉及机场影响, 中柬及其他国际航线影响,
@@ -1298,17 +1612,25 @@ def analyze_events_aviation_impact(
         if not isinstance(parsed, list):
             raise ValueError("AI返回的会议活动分析不是合法JSON数组")
         results = []
+        skipped_ended = 0
         for entry in parsed:
             if isinstance(entry, dict):
                 cleaned = sanitize_event_record(entry)
-                if cleaned:
-                    results.append(cleaned)
-        log(f"第5板块（会议会展及节庆航空预测）完成：结构化输出 {len(results)} 项重点活动。")
+                if not cleaned:
+                    continue
+                if is_event_record_ended(cleaned, TODAY_DATE):
+                    skipped_ended += 1
+                    continue
+                results.append(cleaned)
+        if skipped_ended:
+            log(f"第5板块时效守卫：已自动拦截并剔除 {skipped_ended} 项已结束活动。")
+        log(f"第5板块（会议会展及节庆航空预测）完成：结构化输出 {len(results)} 项未来/进行中重点活动。")
         return results
     except Exception as exc:
         log(f"[警告] 第5板块AI结构化预测失败，改用保守兜底清单：{exc}")
-        return [
-            sanitize_event_record({
+        fallback_list = []
+        for e in event_items[:10]:
+            rec = sanitize_event_record({
                 "活动名称": e["标题"],
                 "活动分类": e.get("活动范围分类", ""),
                 "举办时间": "详见原文（未完成自动解析）",
@@ -1320,8 +1642,9 @@ def analyze_events_aviation_impact(
                 "来源": e.get("来源", ""),
                 "发布时间": e.get("发布时间", ""),
             })
-            for e in event_items[:10]
-        ]
+            if rec and not is_event_record_ended(rec, TODAY_DATE):
+                fallback_list.append(rec)
+        return fallback_list
 
 
 def enforce_policy_status_guard(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1473,7 +1796,7 @@ def analyze_policies_compliance(all_items: list[dict[str, Any]]) -> list[dict[st
 2. 没有明确公布生效日期时，填“未公布/待核实”，绝不臆测。
 3. 原始官方链接：仅当提供列表中的链接确为政府/官方机构（如 .gov.kh、.gov.cn、akp.gov.kh、ssca.gov.kh、iata.org、icao.int 等）时填入；若只是普通媒体链接，请留空“原始官方链接”，只填“新闻来源链接”。
 4. 输出以实际经营合规为导向，明确写清对航空公司及金边营业部的具体影响、是否需要调整业务流程（是/否/待评估）、是否需要采取行动（是/否/持续跟踪）。
-5. 机场统一写“德崇国际机场”、“暹粒吴哥国际机场”、“西哈努克国际机场”；航线写“国航金边—北京航线”、“深航金边—深圳航线”、“海南航空海口—金边航线”。
+5. 机场统一写“德崇国际机场”、“暹粒吴哥国际机场”、“西哈努克国际机场”；航线写“国航金边—北京航线”、“深航金边—深圳航线”、“海航海口—金边航线”（海航统一使用简称“海航”）。
 6. 只输出纯 JSON 数组，不要添加任何 markdown 解释文字。每项包含键：
    政策或法规名称, 发布机构, 原始官方链接, 新闻来源链接, 发布日期, 生效日期, 适用对象,
    政策核心内容, 涉及合规领域, 次要合规领域, 政策状态, 对航空公司及金边营业部的具体影响,
@@ -1551,7 +1874,7 @@ def make_analysis(
 1. 只输出以下七个部分，不要添加大标题、日期、导语或落款；网页会自动显示报告标题和日期；不要输出票价监测内容。
 2. 全文控制在1350个汉字以内，优先短句、分条展示；关键航司、航线、合规风险与动作使用**加粗**。
 3. 严格区分事实、主办方预测与AI推测；不得编造任何数字、航班、票价、客座率或增长百分比。
-4. 航司与机场规范：统一写**国航金边—北京航线**、**深航金边—深圳航线**、**海南航空海口—金边航线**、**德崇国际机场**（严禁写TIA或CA KTI—PEK）。
+4. 航司与机场规范：统一写**国航金边—北京航线**、**深航金边—深圳航线**、**海航海口—金边航线**（海航统一使用简称“海航”）、**德崇国际机场**（严禁写TIA或CA KTI—PEK）。
 5. 法规政策严格区分状态（不得把草案或未核实媒体报道写成已正式生效）。
 6. 第七部分行动建议直接用“1. 2. 3. 4.”正常编号，不得在开头写“建议：”，不得提出针对已结束活动的过期动作。
 
@@ -1562,12 +1885,12 @@ def make_analysis(
 最多2—3条，关注德崇国际机场及其他机场、航线/运力与吞吐动态。
 
 **三、航司、代理人与渠道竞争**
-梳理中柬航线及日韩/东南亚中转替代动作；无证据的航司不作推断。
+重点梳理海航、东航、南航、厦航竞争动态，并结合实际新闻关注柬国航、柬埔寨航空、春秋航空等中柬航线及日韩/东南亚中转替代动作；无证据的航司不作推断，不得只关注单一竞争对手。
 
-**四、重要会议会展及节庆活动预测（第5板块速览）**
-提炼值得关注的重点活动与潜在客流高峰窗口，必须注明数据性质（①已公布/②主办方预测/③AI推测）和置信度；无依据不写人数或增幅。
+**四、重要会议会展及节庆活动预测**
+提炼值得关注的未来重点活动与潜在客流高峰窗口，必须注明数据性质（①已公布/②主办方预测/③AI推测）和置信度；无依据不写人数或增幅，严禁收录已结束活动。
 
-**五、法律法规与合规预警（第6板块速览）**
+**五、法律法规与合规预警**
 提炼涉及12大合规领域的政策动态，必须逐条标明政策状态（如“官方信息尚未核实”、“政策草案”、“已正式生效”等）以及是否需要营业部采取行动。
 
 **六、对国航及深航经营影响**
@@ -1644,7 +1967,7 @@ def render_events_section_html(
             for h in upcoming_holidays
         )
         parts.append(
-            '<div class="sub-block"><h3>未来45天内柬埔寨固定公历法定节庆节点</h3>'
+            '<div class="sub-block"><h3>未来60天内柬埔寨固定公历法定节庆节点</h3>'
             '<p class="mini-note">注：仅收录日期固定的公历法定假日；柬新年、佛诞节、亡人节、送水节等农历节庆以当年政府正式公报为准。</p>'
             '<table><thead><tr><th>日期</th><th>节庆名称</th><th>倒计时</th><th>客流提示</th><th>数据性质</th></tr></thead>'
             f'<tbody>{rows}</tbody></table></div>'
@@ -1670,15 +1993,15 @@ def render_events_section_html(
                 f'</span></div>'
                 f'<div class="meta-line">类别：{html.escape(ev["活动分类"])} ｜ 时间：{html.escape(ev["举办时间"])}（{html.escape(ev["持续天数"])}） ｜ 地点：{html.escape(ev["举办地点"])}</div>'
                 f'<table class="kv-table">'
-                f'<tr><th>预计参与人数</th><td>{html.escape(ev["预计参与人数"])}（来源：{html.escape(ev["人数与数据来源"])}）</td></tr>'
-                f'<tr><th>国际/商务占比</th><td>{html.escape(ev["国际参与者与商务旅客比例"])}</td></tr>'
-                f'<tr><th>主要客源地</th><td>{html.escape(ev["主要客源国及客源城市"])}</td></tr>'
-                f'<tr><th>涉及机场影响</th><td>{html.escape(ev["涉及机场影响"])}</td></tr>'
-                f'<tr><th>航线影响分析</th><td>{html.escape(ev["中柬及其他国际航线影响"])}</td></tr>'
-                f'<tr><th>进出港高峰</th><td>{html.escape(ev["集中到达与离境高峰研判"])}</td></tr>'
-                f'<tr><th>国航经营影响</th><td>{html.escape(ev["对国航客座率销售收益及团队客源影响"])}</td></tr>'
-                f'<tr><th>营销关注机会</th><td>{html.escape(ev["重点关注航线日期与营销机会"])}</td></tr>'
-                f'<tr><th>依据与不确定性</th><td>{html.escape(ev["预测依据与不确定性说明"])}</td></tr>'
+                f'<tr><th>预计参与人数</th><td>{html.escape(str(ev.get("预计参与人数", "公开资料未披露")))}（来源：{html.escape(str(ev.get("人数与数据来源", "无")))}）</td></tr>'
+                f'<tr><th>国际/商务占比</th><td>{html.escape(str(ev.get("国际参与者与商务旅客比例", "公开资料未披露")))}</td></tr>'
+                f'<tr><th>主要客源地</th><td>{html.escape(str(ev.get("主要客源国及客源城市", "公开资料未披露")))}</td></tr>'
+                f'<tr><th>涉及机场影响</th><td>{html.escape(str(ev.get("涉及机场影响", "公开资料未披露")))}</td></tr>'
+                f'<tr><th>航线影响分析</th><td>{html.escape(str(ev.get("中柬及其他国际航线影响", "公开资料未披露")))}</td></tr>'
+                f'<tr><th>进出港高峰</th><td>{html.escape(str(ev.get("集中到达与离境高峰研判", "待进一步研判")))}</td></tr>'
+                f'<tr><th>国航经营影响</th><td>{html.escape(str(ev.get("对国航客座率销售收益及团队客源影响", "暂缺客观规模依据")))}</td></tr>'
+                f'<tr><th>营销关注机会</th><td>{html.escape(str(ev.get("重点关注航线日期与营销机会", "待进一步核实")))}</td></tr>'
+                f'<tr><th>依据与不确定性</th><td>{html.escape(str(ev.get("预测依据与不确定性说明", "公开信息有限")))}</td></tr>'
                 f'</table></div>'
             )
         parts.append("".join(cards))
@@ -1775,6 +2098,7 @@ def render_report_html(
     upcoming_holidays: list[dict[str, Any]],
     archive_links_html: str = "",
     is_archive_page: bool = False,
+    dual_ai_review: dict[str, Any] | None = None,
 ) -> str:
     core_categories = [
         ("一", "中文媒体头条"),
@@ -1818,6 +2142,14 @@ def render_report_html(
     else:
         nav_link = '<p class="top-nav"><a href="periodic/index.html">查看周报 / 月报归档 →</a></p>'
 
+    review_badge = ""
+    if isinstance(dual_ai_review, dict) and dual_ai_review.get("passed") is True:
+        reviewer_model = html.escape(str(dual_ai_review.get("model", "")))
+        review_badge = f' ｜ 交叉校验：<span class="tag tag-fact">双AI审核通过（{reviewer_model}）</span>'
+    elif isinstance(dual_ai_review, dict) and dual_ai_review.get("status"):
+        reason = html.escape(str(dual_ai_review.get("label", "单AI初稿（未完成第二AI审核）")))
+        review_badge = f' ｜ 交叉校验：<span class="tag tag-nature">{reason}</span>'
+
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1855,8 +2187,8 @@ footer{{margin-top:36px;color:#888;font-size:12px;border-top:1px solid #e5e7eb;p
 </head>
 <body>
 {nav_link}
-<h1>柬埔寨每日动态（六大固定监测板块）</h1>
-<p>报告日期：{date_str}｜更新时间：{update_time_str}（柬埔寨时间）｜总采集：{count} 条 ｜ 重点活动分析：{len(events_analysis)} 项 ｜ 法规政策：{len(policies_analysis)} 条</p>
+<h1>柬埔寨每日动态</h1>
+<p>报告日期：{date_str}｜更新时间：{update_time_str}（柬埔寨时间）｜总采集：{count} 条 ｜ 重点活动分析：{len(events_analysis)} 项 ｜ 法规政策：{len(policies_analysis)} 条{review_badge}</p>
 <div class="summary"><strong>今日核心动态综述</strong><br><br>{analysis_html}</div>
 {''.join(html_items) if html_items else '<p class="empty-tip">常规监测板块暂无符合条件的新增新闻。</p>'}
 {events_html}
@@ -1876,12 +2208,279 @@ footer{{margin-top:36px;color:#888;font-size:12px;border-top:1px solid #e5e7eb;p
 </html>"""
 
 
+def _build_compact_snippets(items: list[dict[str, Any]], max_chars: int = 2400) -> str:
+    """压缩核心新闻原文摘要，优先保留标题、发布日期、来源与时效状态。"""
+    lines: list[str] = []
+    used = 0
+    for idx, n in enumerate(items, 1):
+        line = (
+            f"{idx}. [{n.get('分类', '')}] {n.get('标题', '')}"
+            f" | 原题:{n.get('原标题', '')[:80]}"
+            f" | 发布:{n.get('发布时间', '')}"
+            f" | 来源:{n.get('来源', '')}"
+        )
+        if n.get("事件日期"):
+            line += f" | 事件日:{n['事件日期']}"
+        if n.get("政策状态初判"):
+            line += f" | 政策初判:{n['政策状态初判']}"
+        if n.get("官方直连"):
+            line += " | 官方域名:是"
+        if used + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    return "\n".join(lines)
+
+
+def _validate_reviewed_draft(
+    original: dict[str, Any],
+    candidate: Any,
+) -> tuple[bool, str, dict[str, Any]]:
+    """校验第二AI返回的JSON结构完整性，防止字段缺失、类型错乱或误删原有板块。"""
+    if not isinstance(candidate, dict):
+        return False, "返回结果不是JSON对象", original
+
+    required_keys = ["date", "categories_order", "analysis", "news", "events_analysis", "policies_analysis"]
+    for key in required_keys:
+        if key not in candidate:
+            return False, f"缺少必要字段：{key}", original
+
+    if not isinstance(candidate.get("categories_order"), list) or len(candidate["categories_order"]) != 6:
+        return False, "categories_order 结构异常（必须为6个固定监测板块）", original
+    if not isinstance(candidate.get("analysis"), str) or not candidate["analysis"].strip():
+        return False, "analysis 字段为空或类型错误", original
+    if not isinstance(candidate.get("news"), list):
+        return False, "news 字段不是数组", original
+    if not isinstance(candidate.get("events_analysis"), list):
+        return False, "events_analysis 字段不是数组", original
+    if not isinstance(candidate.get("policies_analysis"), list):
+        return False, "policies_analysis 字段不是数组", original
+
+    # 防止第二AI意外清空常规新闻
+    if original.get("news") and len(candidate["news"]) == 0:
+        return False, "审核后 news 意外被清空，已拒绝覆盖", original
+
+    merged = dict(original)
+    merged["analysis"] = normalize_aviation_terms(clean_markdown_symbols(candidate["analysis"]))
+    merged["news"] = candidate["news"]
+    # 再次对第5、第6板块执行硬护栏及已结束活动过滤
+    cleaned_events = []
+    for ev in candidate["events_analysis"]:
+        if isinstance(ev, dict):
+            s_ev = sanitize_event_record(ev)
+            if s_ev and not is_event_record_ended(s_ev, TODAY_DATE):
+                cleaned_events.append(s_ev)
+    merged["events_analysis"] = cleaned_events
+
+    cleaned_policies = []
+    for pol in candidate["policies_analysis"]:
+        if isinstance(pol, dict):
+            s_pol = enforce_policy_status_guard(pol)
+            if s_pol:
+                cleaned_policies.append(s_pol)
+    merged["policies_analysis"] = cleaned_policies
+
+    # 强制保留原有关键计数与固定字段
+    merged["count"] = len(merged["news"])
+    merged["section_counts"] = dict(Counter(n.get("分类", "未分类") for n in merged["news"] if isinstance(n, dict)))
+    merged["categories_order"] = original["categories_order"]
+    merged["date"] = original["date"]
+    return True, "结构校验通过", merged
+
+
+def _build_draft_for_review(draft_json: dict[str, Any], max_chars: int = 3400) -> str:
+    """将初稿 JSON 裁剪至安全长度，避免超过 413/Token 限制。"""
+    compact_news = [
+        {
+            "分类": n.get("分类", ""),
+            "标题": str(n.get("标题", ""))[:100],
+            "来源": str(n.get("来源", ""))[:40],
+            "发布时间": str(n.get("发布时间", "")),
+            "链接": str(n.get("链接", "")),
+            "时效状态": str(n.get("时效状态", "")),
+        }
+        for n in (draft_json.get("news") or [])[:25]
+        if isinstance(n, dict)
+    ]
+    compact_draft = {
+        "date": draft_json.get("date", TODAY),
+        "categories_order": draft_json.get("categories_order", CATEGORIES_ORDER),
+        "analysis": str(draft_json.get("analysis", ""))[:1400],
+        "news": compact_news,
+        "events_analysis": (draft_json.get("events_analysis") or [])[:8],
+        "policies_analysis": (draft_json.get("policies_analysis") or [])[:10],
+    }
+    text = json.dumps(compact_draft, ensure_ascii=False)
+    if len(text) > max_chars:
+        # 进一步精简 news 条数以严格满足总输入 6000 字符上限
+        while len(text) > max_chars and len(compact_draft["news"]) > 5:
+            compact_draft["news"] = compact_draft["news"][:-2]
+            text = json.dumps(compact_draft, ensure_ascii=False)
+        if len(text) > max_chars:
+            compact_draft["analysis"] = compact_draft["analysis"][:900]
+            compact_draft["events_analysis"] = compact_draft["events_analysis"][:4]
+            compact_draft["policies_analysis"] = compact_draft["policies_analysis"][:5]
+            text = json.dumps(compact_draft, ensure_ascii=False)
+    return text[:max_chars]
+
+
+def _make_degraded_review(reason: str, label: str = "单AI初稿（第二AI未通过校验/已降级）") -> dict[str, Any]:
+    return {
+        "passed": False,
+        "status": "degraded_fallback",
+        "label": label,
+        "model": GITHUB_MODELS_MODEL,
+        "endpoint": GITHUB_MODELS_BASE_URL,
+        "reviewed_at": _reference_now_kh().isoformat(),
+        "reason": _sanitize_secret_text(reason),
+    }
+
+
+def verify_with_github_models(
+    draft_json: dict[str, Any],
+    raw_snippets: list[dict[str, Any]] | str,
+) -> dict[str, Any]:
+    """
+    第二道 AI 交叉校验：使用 OpenAI Python SDK 兼容接口调用 GitHub Models
+    （或通过环境变量切换至现行可用的 OpenAI 兼容端点，如 Azure AI Foundry / OpenAI / DeepSeek）。
+
+    严格保障：
+    - 25秒默认超时；
+    - 总输入控制在 6000 字符以内；
+    - 任何异常（缺少Token / 401 / 403 / 404 / 410 / 413 / 429 / 超时 / JSON解析失败 / 结构校验失败）
+      均安全降级返回主力AI原始初稿，绝不中断报告生成及推送；
+    - 未经成功审核通过的初稿绝不标记为“双AI审核通过”。
+    """
+    fallback = dict(draft_json) if isinstance(draft_json, dict) else {}
+
+    if not SECOND_AI_API_KEY:
+        msg = "未检测到 GITHUB_TOKEN / SECOND_AI_API_KEY，跳过第二AI校验并降级使用主力AI初稿。"
+        log(f"[警告] {msg}")
+        fallback["dual_ai_review"] = _make_degraded_review(msg, "单AI初稿（缺少第二AI密钥）")
+        return fallback
+
+    try:
+        if isinstance(raw_snippets, str):
+            snippets_text = raw_snippets[:2400]
+        else:
+            snippets_text = _build_compact_snippets(raw_snippets or [], max_chars=2400)
+
+        draft_text = _build_draft_for_review(fallback, max_chars=3200)
+        user_content = (
+            f"报告基准日期：{fallback.get('date', TODAY)}（柬埔寨时间）。\n"
+            "【核心新闻原文摘要】\n"
+            f"{snippets_text}\n\n"
+            "【待审核初稿JSON】\n"
+            f"{draft_text}"
+        )
+        # 最终硬截断保护，确保总请求不超过 6000 字符
+        if len(user_content) > GITHUB_MODELS_MAX_INPUT_CHARS:
+            user_content = user_content[:GITHUB_MODELS_MAX_INPUT_CHARS]
+
+        system_prompt = (
+            "你是资深柬埔寨航空市场与合规复核编辑，请对初稿JSON进行独立交叉审核。"
+            "重点核查：\n"
+            "1. 是否存在脱离原文摘要的AI幻觉、虚构数字或错误结论；\n"
+            "2. 新闻发布日期、事件实际发生日期及未来活动计划日期是否准确，已结束活动不得作为未来活动预测；\n"
+            "3. 柬埔寨航空公司（海航统一用简称“海航”）、机场（德崇国际机场等）、航线、航班与航空术语是否准确；\n"
+            "4. 12大政策法规合规领域的专有名词、政策状态与经营影响分析是否准确；\n"
+            "5. 是否存在重复新闻、过期新闻及错误归类；\n"
+            "6. 中文表达是否准确、简洁、专业。\n"
+            "输出铁律：有原文依据的内容保留；有明确证据的错误直接修正；无法核实的信息严禁编造或补充；"
+            "必须保持原有 JSON 数据结构、字段名称与六大板块结构完全不变；"
+            "只能输出纯中文 JSON 对象，禁止附加 Markdown 代码围栏或任何额外解释。"
+        )
+
+        from openai import OpenAI  # type: ignore
+
+        client = OpenAI(
+            base_url=GITHUB_MODELS_BASE_URL,
+            api_key=SECOND_AI_API_KEY,
+            timeout=float(GITHUB_MODELS_TIMEOUT),
+            max_retries=0,
+        )
+        response = client.chat.completions.create(
+            model=GITHUB_MODELS_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=0.1,
+        )
+
+        choices = getattr(response, "choices", None) or []
+        if not choices or not getattr(choices[0], "message", None):
+            raise ValueError("第二AI返回内容为空（无 choices）")
+
+        raw_content = str(getattr(choices[0].message, "content", "") or "").strip()
+        if not raw_content:
+            raise ValueError("第二AI返回文本为空")
+
+        # 严禁 Markdown 围栏，但若外层包裹仍做安全解析校验
+        if raw_content.startswith("```"):
+            log("[警告] 第二AI输出包含Markdown代码围栏，尝试剥离后做严格JSON校验。")
+        parsed = extract_json_from_llm(raw_content)
+        if parsed is None:
+            raise ValueError("第二AI返回内容无法解析为有效JSON")
+
+        ok, check_msg, merged = _validate_reviewed_draft(fallback, parsed)
+        if not ok:
+            raise ValueError(f"第二AI返回JSON未通过结构校验：{check_msg}")
+
+        merged["dual_ai_review"] = {
+            "passed": True,
+            "status": "verified_passed",
+            "label": f"双AI审核通过（{GITHUB_MODELS_MODEL}）",
+            "model": GITHUB_MODELS_MODEL,
+            "endpoint": GITHUB_MODELS_BASE_URL,
+            "reviewed_at": _reference_now_kh().isoformat(),
+            "input_chars": len(user_content),
+            "reason": "第二AI交叉校验通过且JSON结构校验正常",
+        }
+        log(f"第二AI交叉校验通过（模型：{GITHUB_MODELS_MODEL}，输入字符数：{len(user_content)}）。")
+        return merged
+
+    except Exception as exc:
+        err_text = _sanitize_secret_text(exc)
+        status_code = getattr(exc, "status_code", None)
+        if status_code is None:
+            m = re.search(r"\b(401|403|404|410|413|429|500|502|503|504)\b", err_text)
+            status_code = int(m.group(1)) if m else None
+
+        if status_code == 429:
+            tag = "429限流"
+        elif status_code == 413:
+            tag = "413请求过大"
+        elif status_code == 401:
+            tag = "401鉴权失败"
+        elif status_code == 403:
+            tag = "403权限不足"
+        elif status_code in {404, 410}:
+            tag = f"{status_code}接口不可用/已退役"
+        elif "timeout" in err_text.lower() or "timed out" in err_text.lower():
+            tag = f"请求超时({GITHUB_MODELS_TIMEOUT}s)"
+        elif isinstance(exc, ImportError):
+            tag = "未安装openai依赖"
+        elif "json" in err_text.lower() or "结构校验" in err_text:
+            tag = "JSON解析或结构校验失败"
+        else:
+            tag = "调用异常"
+
+        warn_msg = f"第二AI审核降级（{tag}）：{err_text[:240]}"
+        log(f"[警告] {warn_msg} —— 已保留主力AI原始初稿，继续生成报告与推送。")
+        fallback["dual_ai_review"] = _make_degraded_review(
+            warn_msg, f"单AI初稿（第二AI审核降级：{tag}）"
+        )
+        return fallback
+
+
 def save_reports(
     items: list[dict[str, Any]],
     analysis: str,
     events_analysis: list[dict[str, Any]],
     policies_analysis: list[dict[str, Any]],
     upcoming_holidays: list[dict[str, Any]],
+    dual_ai_review: dict[str, Any] | None = None,
 ) -> None:
     run_stamp = NOW_KH.strftime("%Y-%m-%d_%H%M")
     daily_json_path = REPORTS_DIR / f"daily_{TODAY}.json"
@@ -1889,6 +2488,7 @@ def save_reports(
     latest_path = REPORTS_DIR / "latest.json"
 
     section_counts = dict(Counter(n.get("分类", "未分类") for n in items))
+    review_meta = dual_ai_review or _make_degraded_review("未执行第二AI校验", "单AI初稿（未执行第二AI校验）")
 
     payload = {
         "date": TODAY,
@@ -1902,16 +2502,18 @@ def save_reports(
         "policy_status_options": POLICY_STATUS_OPTIONS,
         "analysis": analysis,
         "monitoring_scope": [
-            "柬埔寨航空/柬国航", "东航", "南航", "深航", "越航", "泰航",
-            "亚洲航空", "韩国航司", "代理人及旅行社",
+            "重点航司：海航、东航、南航、厦航",
+            "选择性监测：柬国航、柬埔寨航空、春秋航空、深航、越航、泰航、亚洲航空、韩国航司",
+            "代理人及旅行社",
             "国航金边—北京航线；深航金边—深圳航线",
-            "海南航空：海口—金边航线；竞品南航/东航/厦航及其他中国/日韩/东南亚航司",
+            "海航：海口—金边航线；竞品南航/东航/厦航及其他中国/日韩/东南亚航司",
             "金边至中国主要城市直飞",
             "韩国/新加坡/泰国/越南中转",
             "GDP、贸易、投资、汇率、关税、就业、旅游政策",
             "重要会议会展及节庆、大型活动监测（8大范围 + 航空客流影响预测）",
             "法律法规与政策监测（12大合规领域 + 7类法定状态严格区分）",
         ],
+        "dual_ai_review": review_meta,
         "news": items,
         "events_analysis": events_analysis,
         "fixed_holiday_reminders": upcoming_holidays,
@@ -1933,6 +2535,7 @@ def save_reports(
         policies_analysis=policies_analysis,
         upcoming_holidays=upcoming_holidays,
         is_archive_page=True,
+        dual_ai_review=review_meta,
     )
     archive_file.write_text(archive_page, encoding="utf-8")
 
@@ -1960,9 +2563,10 @@ def save_reports(
         upcoming_holidays=upcoming_holidays,
         archive_links_html=archive_links,
         is_archive_page=False,
+        dual_ai_review=review_meta,
     )
     (DOCS_DIR / "index.html").write_text(index_page, encoding="utf-8")
-    log("JSON及历史归档网页报告（六大固定板块）已全部生成。")
+    log("JSON及历史归档网页报告已全部生成。")
 
 
 def build() -> None:
@@ -1973,12 +2577,61 @@ def build() -> None:
     news = deduplicate_news(news)
     news = filter_historical_duplicates(news, history_items)
 
-    upcoming_holidays = get_upcoming_fixed_holidays(TODAY_DATE, window_days=45)
+    # 翻译后再次做一次中文日期与时效核验，防止英文未识别但中文明确已结束的活动漏网
+    cleaned_news: list[dict[str, Any]] = []
+    for item in news:
+        temporal = assess_temporal_validity(
+            item.get("标题", ""),
+            item.get("发布时间", ""),
+            TODAY_DATE,
+            item.get("分类", ""),
+            item.get("原标题", ""),
+        )
+        item["发布日期"] = temporal["published_date"]
+        item["时效状态"] = temporal["temporal_status"]
+        item["可信度"] = temporal["credibility"]
+        if temporal["temporal_note"]:
+            item["时效核验说明"] = temporal["temporal_note"]
+        if item.get("分类") == "重要会议会展及节庆活动" and (
+            temporal["is_ended"] or temporal["date_mismatch"]
+        ):
+            log(f"  [时效守卫] 过滤已结束/旧闻活动：{item.get('标题', '')[:40]}")
+            continue
+        cleaned_news.append(item)
+    news = cleaned_news
+
+    upcoming_holidays = get_upcoming_fixed_holidays(TODAY_DATE, window_days=60)
     events_analysis = analyze_events_aviation_impact(news, upcoming_holidays)
     policies_analysis = analyze_policies_compliance(news)
     analysis = make_analysis(news, events_analysis, policies_analysis)
 
-    save_reports(news, analysis, events_analysis, policies_analysis, upcoming_holidays)
+    # 第一步：组装主力AI六大板块 JSON 初稿
+    draft_json = {
+        "date": TODAY,
+        "categories_order": CATEGORIES_ORDER,
+        "analysis": analysis,
+        "news": news,
+        "events_analysis": events_analysis,
+        "policies_analysis": policies_analysis,
+        "fixed_holiday_reminders": upcoming_holidays,
+    }
+
+    # 第二步：调用 GitHub Models / OpenAI 兼容接口独立交叉校验（异常自动降级）
+    reviewed = verify_with_github_models(draft_json, news)
+    news = reviewed.get("news", news)
+    events_analysis = reviewed.get("events_analysis", events_analysis)
+    policies_analysis = reviewed.get("policies_analysis", policies_analysis)
+    analysis = reviewed.get("analysis", analysis)
+    dual_ai_review = reviewed.get("dual_ai_review")
+
+    save_reports(
+        news,
+        analysis,
+        events_analysis,
+        policies_analysis,
+        upcoming_holidays,
+        dual_ai_review=dual_ai_review,
+    )
     log("BUILD_SUCCESS")
 
 
