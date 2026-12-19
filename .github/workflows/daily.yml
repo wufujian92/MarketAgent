@@ -1,8 +1,8 @@
-name: 今日市场动态
+name: 柬埔寨每日动态
 
 on:
   schedule:
-    # UTC 01:00 = 柬埔寨时间 (UTC+7) 08:00
+    # 保持原有日报推送时间不变：UTC 01:00 = 柬埔寨时间 (UTC+7) 08:00
     - cron: '0 1 * * *'
   # 支持在 GitHub Actions 页面随时手动触发测试
   workflow_dispatch:
@@ -13,15 +13,17 @@ on:
         default: false
         type: boolean
 
-# 增加 pages 和 id-token 权限
 permissions:
   contents: write
   pages: write
   id-token: write
+  # 说明：官方 GitHub Models (models.github.ai) 已于 2026-07-30 正式下线退役。
+  # 若你在私有兼容环境仍需模型读取权限，可在确认平台支持后启用以下行：
+  # models: read
 
-# 防止手动触发和定时任务同时跑导致 Pages 部署冲突
+# 独立并发组：与周报/月报互不覆盖、互不阻断
 concurrency:
-  group: "pages"
+  group: "marketagent-daily"
   cancel-in-progress: false
 
 jobs:
@@ -45,21 +47,34 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests feedparser
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install requests feedparser openai python-dotenv python-docx openpyxl
+          fi
 
-      - name: Step 1 - Build daily report (6 sections)
+      - name: Step 1 - Build daily report (Dual-AI verification with fallback)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # 默认使用 GitHub Actions 内置 GITHUB_TOKEN（无须硬编码）
+          GITHUB_TOKEN: ${{ github.token }}
+          # 若切换至 Azure AI Foundry / OpenAI / DeepSeek 等现行 OpenAI 兼容接口，配置以下 Secrets 即可：
+          SECOND_AI_API_KEY: ${{ secrets.SECOND_AI_API_KEY }}
+          SECOND_AI_BASE_URL: ${{ vars.SECOND_AI_BASE_URL }}
+          SECOND_AI_MODEL: ${{ vars.SECOND_AI_MODEL }}
         run: python run_daily.py build
 
-      - name: Step 2 - Commit and push archive reports
+      - name: Step 2 - Commit and push daily archive reports
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f reports/ docs/
-          git diff --staged --quiet || git commit -m "chore: update daily market report (6 sections)"
-          git pull --rebase origin main || true
-          git push
+          git add -f reports/daily_*.json reports/latest.json docs/index.html docs/archive/
+          git diff --staged --quiet || git commit -m "chore: update daily market report (V2.0)"
+          for i in 1 2 3; do
+            git pull --rebase --autostash origin main || true
+            git push && break
+            sleep 5
+          done
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
