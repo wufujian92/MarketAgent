@@ -737,10 +737,43 @@ _MONTH_MAP = {
 }
 
 _PAST_EVENT_MARKERS = [
-    "已结束", "已闭幕", "圆满落幕", "圆满结束", "闭幕", "落幕", "回顾",
-    "concluded", "ended", "wrapped up", "closed", "came to a close",
-    "held on", "took place on", "was held", "successfully concluded",
+    "已结束", "已闭幕", "圆满落幕", "圆满结束", "圆满举行", "顺利闭幕", "顺利结束",
+    "成功举办", "成功召开", "闭幕", "落幕", "回顾", "总结", "峰会后", "会后", "成果",
+    "concluded", "ended", "wrapped up", "closed", "came to a close", "post-summit",
+    "held on", "held in", "took place on", "took place in", "was held", "successfully concluded",
+    "hosted the", "hailed as", "reflects on", "recap", "outcomes of", "results of", "legacy of",
 ]
+
+# 已知已闭幕的重大活动黑名单（仅拦截对应届次，明确提及未来届次如2027/2028/下一届时不误伤）
+KNOWN_ENDED_EVENTS: list[dict[str, Any]] = [
+    {
+        "name": "2026年第20届法语国家峰会",
+        "end_date": date(2026, 11, 15),
+        "keywords": [
+            "法语国家峰会", "法语国家组织峰会", "法语国家国际组织峰会", "法语峰会",
+            "francophonie summit", "francophone summit", "oif summit",
+            "sommet de la francophonie", "20th francophonie", "xxe sommet",
+        ],
+        "future_exemptions": [
+            "2027", "2028", "2029", "2030", "21st", "xxie", "第21届", "下一届", "下届",
+        ],
+    },
+]
+
+
+def matches_known_ended_event(text: str, ref_date: date) -> tuple[bool, str]:
+    """检查文本是否命中已知已结束活动（例如2026年11月15日已闭幕的法语国家峰会）。"""
+    if not text:
+        return False, ""
+    lower = text.lower()
+    for ev in KNOWN_ENDED_EVENTS:
+        if ref_date <= ev["end_date"]:
+            continue
+        if any(kw in lower for kw in ev["keywords"]):
+            if any(ex in lower for ex in ev["future_exemptions"]):
+                continue
+            return True, f"命中已闭幕活动：{ev['name']}（已于{ev['end_date'].isoformat()}结束）"
+    return False, ""
 
 
 def _safe_date(year: int, month: int, day: int) -> date | None:
@@ -819,6 +852,22 @@ def extract_dates_from_text(text: str, ref_date: date | None = None) -> list[dat
             if candidate:
                 _add(candidate)
 
+    # 6. 仅含年份+月份（如 "2026年11月" / "November 2026" / "2026-11"），取当月最后一天作为结束日
+    if not found:
+        import calendar as _cal
+        for m in re.finditer(r"(20\d{2})\s*年\s*(\d{1,2})\s*月", text):
+            y, mo = int(m.group(1)), int(m.group(2))
+            if 1 <= mo <= 12:
+                _add(_safe_date(y, mo, _cal.monthrange(y, mo)[1]))
+        for m in re.finditer(r"\b(20\d{2})[-/](0?[1-9]|1[0-2])\b", text):
+            y, mo = int(m.group(1)), int(m.group(2))
+            _add(_safe_date(y, mo, _cal.monthrange(y, mo)[1]))
+        for m in re.finditer(rf"\b({month_pat})\.?\s+(20\d{{2}})\b", text, flags=re.IGNORECASE):
+            mo = _MONTH_MAP.get(m.group(1).lower(), 0)
+            y = int(m.group(2))
+            if 1 <= mo <= 12:
+                _add(_safe_date(y, mo, _cal.monthrange(y, mo)[1]))
+
     found.sort()
     return found
 
@@ -874,7 +923,14 @@ def assess_temporal_validity(
     credibility = "高" if pub_date else "低"
     note = ""
 
-    if not pub_date:
+    matched_ended, ended_reason = matches_known_ended_event(combined, ref_date)
+    if matched_ended:
+        is_ended = True
+        date_mismatch = True
+        status = "event_ended"
+        credibility = "低"
+        note = ended_reason
+    elif not pub_date:
         status = "unknown_publish_date"
         credibility = "低"
         note = "缺少有效发布日期，降低可信度"
@@ -907,7 +963,7 @@ def assess_temporal_validity(
         is_ended = True
         status = "event_ended"
         credibility = "低"
-        note = "标题含闭幕/已结束表述，不得作为未来活动预测"
+        note = "标题含闭幕/已结束/回顾表述，不得作为未来活动预测"
 
     return {
         "published_date": pub_date.isoformat() if pub_date else "",
@@ -925,8 +981,13 @@ def is_event_record_ended(record: dict[str, Any], ref_date: date) -> bool:
     """对第5板块结构化活动进行二次日期守卫，剔除已结束活动（如 2026-11-15 法语国家峰会）。"""
     time_text = str(record.get("举办时间", "") or "")
     name_text = str(record.get("活动名称", "") or "")
-    combined_lower = f"{time_text} {name_text}".lower()
-    if any(mk in combined_lower for mk in ["已结束", "已闭幕", "圆满落幕", "concluded", "ended", "wrapped up"]):
+    summary_text = str(record.get("预测依据与不确定性说明", "") or "")
+    combined = f"{time_text} {name_text} {summary_text}"
+    combined_lower = combined.lower()
+    matched_ended, _ = matches_known_ended_event(combined, ref_date)
+    if matched_ended:
+        return True
+    if any(mk in combined_lower for mk in ["已结束", "已闭幕", "圆满落幕", "顺利闭幕", "圆满举行", "成功举办", "成功召开", "concluded", "ended", "wrapped up", "post-summit"]):
         return True
     dates = extract_dates_from_text(time_text, ref_date=ref_date)
     if not dates:
@@ -1436,6 +1497,10 @@ def collect_news(history_items: list[dict[str, str]] | None = None) -> list[dict
 
                 published = entry_datetime(entry)
                 pub_str = published.strftime("%Y-%m-%d %H:%M") if published else ""
+                matched_ended, ended_reason = matches_known_ended_event(clean_title, TODAY_DATE)
+                if matched_ended:
+                    log(f"  [时效过滤] 跳过已知已结束活动新闻：{clean_title[:50]}（{ended_reason}）")
+                    continue
                 temporal = assess_temporal_validity(clean_title, pub_str, TODAY_DATE, final_category, clean_title)
                 if temporal["date_mismatch"] and final_category == "重要会议会展及节庆活动":
                     log(f"  [时效过滤] 跳过旧闻重发活动：{clean_title[:40]}（{temporal['temporal_note']}）")
@@ -1596,7 +1661,7 @@ def analyze_events_aviation_impact(
 3. "置信度"字段只能填“高”、“中”、“低”之一，并在"预测依据与不确定性说明"中说明依据与不确定因素。
 4. 机场名称统一使用“德崇国际机场”、“暹粒吴哥国际机场”、“西哈努克国际机场”（严禁写TIA）。
 5. 航线表达统一使用“国航金边—北京航线”、“深航金边—深圳航线”、“海航海口—金边航线”，不得写成三字码拼接形式，不得把深圳航线写成国航航线。
-6. 严格区分新闻发布日期、事件实际发生日期与活动计划举办日期：凡实际举办/结束日期早于 {TODAY} 的活动（例如已结束的峰会或节庆），一律剔除，不得作为未来活动预测收录，更不得提出过期营销建议。
+6. 严格区分新闻发布日期、事件实际发生日期与活动计划举办日期：凡实际举办/结束日期早于 {TODAY} 的活动（例如已于2026年11月15日闭幕的第20届法语国家峰会），一律剔除，不得作为未来活动预测收录，更不得提出过期营销建议。
 7. 只输出纯 JSON 数组，不要输出任何 markdown 解释文字。每个对象必须包含以下键：
    活动名称, 活动分类, 举办时间, 持续天数, 举办地点, 预计参与人数, 数据性质, 人数与数据来源,
    国际参与者与商务旅客比例, 主要客源国及客源城市, 涉及机场影响, 中柬及其他国际航线影响,
@@ -1953,7 +2018,7 @@ def render_events_section_html(
     raw_event_news: list[dict[str, Any]],
 ) -> str:
     parts = [
-        '<h2>五、重要会议会展及节庆、大型活动监测（含航空市场预测）</h2>',
+        '<h2>五、重要会议会展及节庆、大型活动监测</h2>',
         '<p class="section-note">监测覆盖国际峰会/政府商务/展览博览/行业会议/传统节庆与公共假期/体育文化活动/商协会与大型企业活动等8大范围。严格区分：①已公布实际数据、②主办方预测数据、③AI基于历史规律推测。</p>',
     ]
 
@@ -1999,7 +2064,7 @@ def render_events_section_html(
                 f'<tr><th>涉及机场影响</th><td>{html.escape(str(ev.get("涉及机场影响", "公开资料未披露")))}</td></tr>'
                 f'<tr><th>航线影响分析</th><td>{html.escape(str(ev.get("中柬及其他国际航线影响", "公开资料未披露")))}</td></tr>'
                 f'<tr><th>进出港高峰</th><td>{html.escape(str(ev.get("集中到达与离境高峰研判", "待进一步研判")))}</td></tr>'
-                f'<tr><th>国航经营影响</th><td>{html.escape(str(ev.get("对国航客座率销售收益及团队客源影响", "暂缺客观规模依据")))}</td></tr>'
+                f'<tr><th>国航/深航经营影响</th><td>{html.escape(str(ev.get("对国航客座率销售收益及团队客源影响", "暂缺客观规模依据")))}</td></tr>'
                 f'<tr><th>营销关注机会</th><td>{html.escape(str(ev.get("重点关注航线日期与营销机会", "待进一步核实")))}</td></tr>'
                 f'<tr><th>依据与不确定性</th><td>{html.escape(str(ev.get("预测依据与不确定性说明", "公开信息有限")))}</td></tr>'
                 f'</table></div>'
@@ -2146,9 +2211,6 @@ def render_report_html(
     if isinstance(dual_ai_review, dict) and dual_ai_review.get("passed") is True:
         reviewer_model = html.escape(str(dual_ai_review.get("model", "")))
         review_badge = f' ｜ 交叉校验：<span class="tag tag-fact">双AI审核通过（{reviewer_model}）</span>'
-    elif isinstance(dual_ai_review, dict) and dual_ai_review.get("status"):
-        reason = html.escape(str(dual_ai_review.get("label", "单AI初稿（未完成第二AI审核）")))
-        review_badge = f' ｜ 交叉校验：<span class="tag tag-nature">{reason}</span>'
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -2596,6 +2658,12 @@ def build() -> None:
             temporal["is_ended"] or temporal["date_mismatch"]
         ):
             log(f"  [时效守卫] 过滤已结束/旧闻活动：{item.get('标题', '')[:40]}")
+            continue
+        matched_ended, ended_reason = matches_known_ended_event(
+            f"{item.get('标题', '')} {item.get('原标题', '')}", TODAY_DATE
+        )
+        if matched_ended:
+            log(f"  [时效守卫] 过滤已知已结束活动新闻：{item.get('标题', '')[:45]}（{ended_reason}）")
             continue
         cleaned_news.append(item)
     news = cleaned_news
