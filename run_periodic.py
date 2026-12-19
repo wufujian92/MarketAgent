@@ -207,6 +207,35 @@ def canonicalize_url(url: str) -> str:
     return re.sub(r"([?&])(utm_[^=&]+|ocid|ved|usg|hl|gl|ceid)=[^&]*", "", clean).rstrip("?&")
 
 
+_KNOWN_ENDED_EVENTS: list[dict[str, Any]] = [
+    {
+        "end_date": date(2026, 11, 15),
+        "keywords": [
+            "法语国家峰会", "法语国家组织峰会", "法语国家国际组织峰会", "法语峰会",
+            "francophonie summit", "francophone summit", "oif summit",
+            "sommet de la francophonie", "20th francophonie", "xxe sommet",
+        ],
+        "future_exemptions": [
+            "2027", "2028", "2029", "2030", "21st", "xxie", "第21届", "下一届", "下届",
+        ],
+    },
+]
+
+
+def _is_known_ended_event_text(text: str, ref_date: date) -> bool:
+    if not text:
+        return False
+    lower = text.lower()
+    for ev in _KNOWN_ENDED_EVENTS:
+        if ref_date <= ev["end_date"]:
+            continue
+        if any(kw in lower for kw in ev["keywords"]):
+            if any(ex in lower for ex in ev["future_exemptions"]):
+                continue
+            return True
+    return False
+
+
 def merge_events_across_days(raw_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """跨日合并第5板块重点会议会展及节庆活动，保留最新预测与出现次数"""
     merged: list[dict[str, Any]] = []
@@ -214,6 +243,8 @@ def merge_events_across_days(raw_events: list[dict[str, Any]]) -> list[dict[str,
     for ev in sorted(raw_events, key=lambda x: x.get("归档日期", "")):
         name = str(ev.get("活动名称", "")).strip()
         if not name:
+            continue
+        if _is_known_ended_event_text(f"{name} {ev.get('举办时间', '')}", NOW_KH.date()):
             continue
         link = canonicalize_url(ev.get("来源链接", ""))
         matched = None
@@ -332,11 +363,17 @@ def aggregate_historical_reports(start_date: date, end_date: date) -> dict[str, 
                         "analysis": str(data.get("analysis", "")).strip(),
                     }
                 )
+                kept_count = 0
                 for item in news_list:
                     if isinstance(item, dict):
+                        item_text = f"{item.get('标题', '')} {item.get('原标题', '')}"
+                        if _is_known_ended_event_text(item_text, end_date):
+                            continue
                         enriched = dict(item)
                         enriched["归档日期"] = d_str
                         raw_items.append(enriched)
+                        kept_count += 1
+                daily_snapshots[-1]["count"] = kept_count
 
                 for ev in data.get("events_analysis") or []:
                     if isinstance(ev, dict):
@@ -942,7 +979,7 @@ def export_periodic_excel(
         "序号", "活动名称", "活动分类（8大范围）", "举办时间", "持续天数", "举办地点",
         "预计参与人数", "数据性质（①/②/③）", "人数与数据来源",
         "国际及商务旅客比例", "主要客源国/城市", "涉及机场影响",
-        "中柬及其他国际航线影响", "集中到达/离境高峰", "国航客座率/收益/团队影响",
+        "中柬及其他国际航线影响", "集中到达/离境高峰", "国航/深航经营影响",
         "重点关注航线日期与营销机会", "置信度", "预测依据与不确定性说明", "来源链接", "跟踪天数",
     ]
     for c_idx, h in enumerate(ev_headers, start=1):
